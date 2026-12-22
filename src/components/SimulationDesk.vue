@@ -1,8 +1,43 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, watch, onMounted, onUnmounted, ref } from 'vue'
 import DecisionDesk from './DecisionDesk.vue'
 
+const templates = [
+  { id: 'trend', name: '趋势跟随', description: '快线高于慢线且慢线上行，价格回调后重新收在快线上方。' },
+  {
+    id: 'breakout',
+    name: '突破回踩',
+    description: '收盘突破此前区间高点后，等待后续阳线触及突破位并收回上方。跌破或超时则取消。',
+  },
+  { id: 'candle', name: 'K 线看涨吞没', description: '前一根收阴，当前阳线实体完全覆盖前一根阴线实体。' },
+  { id: 'macd', name: 'MACD 金叉', description: '快慢均线之差 DIF 从下方上穿信号线 DEA。' },
+  { id: 'EMA-ENTRY-01', name: 'EMA 上穿', description: '快线从下方上穿慢线，仅在交叉收盘时触发。' },
+]
+const defaults = {
+  strategy: 'trend',
+  fastPeriod: 12,
+  slowPeriod: 26,
+  signalPeriod: 9,
+  lookback: 20,
+  retest: 5,
+  stopPct: 2,
+  reward: 2,
+}
+type Params = typeof defaults
+const params = ref({ ...defaults })
+const nameOf = (key?: string) => templates.find((t) => t.id === (key || 'EMA-ENTRY-01'))?.name
 type Plan = {
+  reviewNote?: string
+  strategyName?: string
+  evidence?: string
+  entry?: string
+  entryAt?: number
+  approvedAt?: number
+  exitPrice?: string
+  closedAt?: number
+  mark?: string
+  basis?: string
+  version?: number
   id: string
   symbol: string
   account: string
@@ -35,8 +70,9 @@ type Account = {
   count: number
   lock: boolean
 }
-type Bar = { t: number; o: string; h: string; l: string; c: string }
+type Bar = { v: string; t: number; o: string; h: string; l: string; c: string }
 type Market = {
+  condition?: string
   base?: { long: number; short: number; neutral: number }
   missed?: number
   enabled: boolean
@@ -50,11 +86,18 @@ type Market = {
   error: string
   uncertain: boolean
   bars: Bar[]
-  spec?: { fee: string; slip: string; version: number }
+  spec?: Partial<Params> & { fee: string; slip: string; version: number }
 }
 type Run = {
+  config: Partial<Params>
   quotes: { symbol: string; at: number; price: string }[]
-  versions: { cutoff?: number; exitHour?: number; version: number; fee: string; slip: string }[]
+  versions: (Partial<Params> & {
+    cutoff?: number
+    exitHour?: number
+    version: number
+    fee: string
+    slip: string
+  })[]
   id: string
   mode: string
   paused: boolean
@@ -77,10 +120,10 @@ type Run = {
   events: { id: string; at: number; status: string; reason: string }[]
   curve: { equity: string; account: string; at: number }[]
 }
-const props = defineProps<{ initial: string }>()
-const emit = defineEmits<{ consumed: [] }>()
-const tabs = ['机会监控', '策略配置', '交易计划', '模拟交易', '回测复盘', '历史人工记录']
-const tab = ref(props.initial ? 1 : 0),
+const props = defineProps<{ initial: string; page: number }>()
+const emit = defineEmits<{ consumed: []; navigate: [number] }>()
+const tabs = ['策略监控', '策略配置', '交易计划与审批', '模拟交易单', '回测复盘', '历史人工记录']
+const tab = computed(() => props.page),
   symbol = ref(props.initial || 'BTCUSDT')
 const live = ref<Run>(),
   report = ref<Run>(),
@@ -101,6 +144,7 @@ const days = ref(0),
   cursor = ref(0),
   selected = ref('live')
 const active = computed(() => Object.entries(live.value?.markets ?? {}).filter(([, m]) => m.enabled))
+const notes = ref<Record<string, string>>({})
 const pending = computed(() => live.value?.plans.filter((p) => p.status === '待审') ?? [])
 const positions = computed(() => live.value?.plans.filter((p) => p.status === '持仓') ?? [])
 const time = (t: number) =>
@@ -110,7 +154,13 @@ const fmt = (n: string | number, d = 4) =>
 const reportSymbol = ref('')
 const bars = computed(() => report.value?.markets[reportSymbol.value]?.bars ?? [])
 const path = computed(() => {
-  const data = (report.value?.curve ?? []).filter((x) => x.account === 'A').map((x) => Number(x.equity))
+  const data = (report.value?.curve ?? [])
+    .filter(
+      (x) =>
+        x.account ===
+        (report.value?.accounts.some((a) => a.id === 'B') && report.value?.mode !== '固定演示' ? 'B' : 'A'),
+    )
+    .map((x) => Number(x.equity))
   const low = Math.min(...data, 1000),
     high = Math.max(...data, 1000)
   return data
@@ -151,6 +201,7 @@ async function refresh() {
 }
 async function loadReport(id: string) {
   selected.value = id
+  report.value = undefined
   try {
     const data = await api('status?runId=' + encodeURIComponent(id) + '&quotes=1')
     if (id === selected.value) {
@@ -164,9 +215,34 @@ async function loadReport(id: string) {
   }
 }
 function change(i: number) {
-  tab.value = i
-  message.value = ''
-  if (i === 4) void loadReport(selected.value)
+  emit('navigate', i)
+}
+watch(
+  tab,
+  (i) => {
+    message.value = ''
+    if (i === 4) void loadReport(selected.value)
+    else if (i !== 5) void refresh()
+  },
+  { immediate: true },
+)
+function loadVersion(v: Run['versions'][number]) {
+  const {
+    strategy = 'EMA-ENTRY-01',
+    fastPeriod = 12,
+    slowPeriod = 26,
+    signalPeriod = 9,
+    lookback = 20,
+    retest = 5,
+    stopPct = 2,
+    reward = 2,
+  } = v
+  params.value = { strategy, fastPeriod, slowPeriod, signalPeriod, lookback, retest, stopPct, reward }
+  fee.value = v.fee
+  slip.value = v.slip
+  intraday.value = v.cutoff != null
+  cutoff.value = v.cutoff ?? 21
+  exitHour.value = v.exitHour ?? 23
 }
 async function act(action: string, body: object = {}) {
   busy.value = true
@@ -174,8 +250,9 @@ async function act(action: string, body: object = {}) {
   try {
     const r = await api(action, body)
     if (action === 'replays') {
-      tab.value = 4
-      await loadReport(r.runId)
+      selected.value = r.runId
+      if (tab.value === 4) await loadReport(r.runId)
+      else change(4)
     } else message.value = r.scanned === false ? '没有可扫描的绑定或任务正在运行' : '已处理'
   } catch (e) {
     message.value = String(e)
@@ -185,12 +262,13 @@ async function act(action: string, body: object = {}) {
   }
 }
 function archive() {
-  if (confirm('归档当前双账户批次，并创建新的 A/B 模拟账户？旧记录保留在回测复盘。')) void act('runs')
+  if (confirm('归档当前批次，并创建新的人工审批模拟账户？旧记录保留在回测复盘。')) void act('runs')
 }
 function replay(mode: string) {
   void act('replays', {
     mode,
     ...schedule.value,
+    ...params.value,
     days: days.value,
     symbol: symbol.value,
     fee: fee.value,
@@ -216,25 +294,36 @@ async function upload(e: Event) {
     message.value = String(e)
   }
 }
-function download() {
-  if (!report.value) return
-  const rows = report.value.ledger.map((r) =>
-    [r.id, r.at, r.side, r.price, r.qty, r.fee, r.delta, r.cash, r.reason].join(','),
-  )
+function downloadBars() {
+  if (!bars.value.length) return
+  const header = 'symbol,market,interval,open_time_utc_ms,open,high,low,close,volume'
+  const data = bars.value.map((b) => [reportSymbol.value, 'spot', '1h', b.t, b.o, b.h, b.l, b.c, b.v].join(','))
   const a = document.createElement('a')
-  a.href = URL.createObjectURL(
-    new Blob(['\uFEFF编号,UTC毫秒,方向,成交价,数量,费用,现金变动,余额,原因\n' + rows.join('\n')], {
-      type: 'text/csv',
-    }),
-  )
-  a.download = 'spot-' + report.value.id + '.csv'
+  a.href = URL.createObjectURL(new Blob([[header, ...data].join('\r\n')], { type: 'text/csv' }))
+  a.download = reportSymbol.value + '-1h-' + report.value?.id + '.csv'
   a.click()
-  URL.revokeObjectURL(a.href)
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+}
+async function download() {
+  if (!report.value) return
+  const id = report.value.id
+  try {
+    const response = await fetch('/api/system/decision/v2/status?format=csv&runId=' + encodeURIComponent(id), {
+      cache: 'no-store',
+    })
+    if (!response.ok) throw Error((await response.json()).message)
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(await response.blob())
+    a.download = '交易复盘-' + id + '-' + Date.now() + '.csv'
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+  } catch (e) {
+    message.value = String(e)
+  }
 }
 let timer: number
 onMounted(() => {
   emit('consumed')
-  void refresh()
   timer = window.setInterval(() => {
     now.value = Date.now()
     if (!busy.value && tab.value < 4) void refresh()
@@ -247,15 +336,10 @@ onUnmounted(() => clearInterval(timer))
   <div class="sim">
     <header class="page-heading">
       <div>
-        <h1>交易决策与复盘</h1>
+        <h1>{{ tabs[tab] }}</h1>
         <p>现货模拟 · 1h 已收盘行情 · 北京时间 · 无实盘下单权限</p>
       </div>
     </header>
-    <nav>
-      <button v-for="(name, i) in tabs" :key="name" class="btn" :class="{ primary: i === tab }" @click="change(i)">
-        {{ name }} {{ i === 2 && pending.length ? pending.length : '' }}
-      </button>
-    </nav>
     <template v-if="tab === 5"
       ><p>现货参考 · 线下登记 · 与模拟账户分开统计</p>
       <DecisionDesk
@@ -268,7 +352,7 @@ onUnmounted(() => clearInterval(timer))
             <div
               v-for="(v, k) in {
                 监控标的: active.length,
-                等待上穿: active.filter(([, m]) => !m.error).length,
+                运行正常: active.filter(([, m]) => !m.error).length,
                 待审计划: pending.length,
                 模拟持仓: positions.length,
                 异常: Object.values(live?.markets || {}).filter((m) => m.error || m.uncertain).length,
@@ -280,25 +364,24 @@ onUnmounted(() => clearInterval(timer))
           </div>
           <section class="panel">
             <div class="tools">
-              <h2>{{ live?.paused ? '已暂停新增' : 'EMA-ENTRY-01 · 仅做多' }}</h2>
+              <h2>{{ live?.paused ? '已暂停新增' : '现货策略 · 人工审批' }}</h2>
               <button class="btn" @click="act('scan')">立即扫描</button
               ><button class="btn primary" @click="change(1)">配置策略</button
-              ><button class="btn" @click="replay('demo')">运行固定演示</button>
+              ><button class="btn" @click="change(2)">交易计划与审批</button>
             </div>
             <p>
-              服务端心跳 {{ time(live?.heartbeat || 0) }} · 每小时检测 EMA12 上穿 EMA26 ·
-              采样报价模拟，可能遗漏短暂穿价
+              服务端心跳 {{ time(live?.heartbeat || 0) }} · 每小时检查已启用策略 · 采样报价模拟，可能遗漏短暂穿价
             </p>
             <p v-if="pending.length" role="status">
               <button class="btn primary" @click="change(2)">{{ pending.length }} 条模拟计划待审</button>
             </p>
             <p v-if="!active.length">暂无监控。先配置已关注的现货标的，或用固定演示查看 A/B 成交差异。</p>
             <article v-for="[k, m] in active" :key="k">
-              <b>{{ k }} · {{ m.direction }}</b
+              <b>{{ k }} · {{ nameOf(m.spec?.strategy) }}</b
               >　{{ m.price }}　{{ m.source }}　报价 {{ time(m.quoteAt) }}
               <p>
-                闭线 {{ time(m.end) }} · EMA12 {{ fmt(m.fast) }} / EMA26 {{ fmt(m.slow) }} ·
-                {{ m.error || '等待下一次上穿' }}
+                闭线 {{ time(m.end) }} · 快线 {{ fmt(m.fast) }} / 慢线 {{ fmt(m.slow) }} ·
+                {{ m.error || m.condition || '等待下一根闭线' }}
               </p>
               <p v-if="m.missed">最近漏扫 {{ time(m.missed) }}，未追溯开仓。</p>
               <p>参数版本 {{ m.spec?.version }}　费率 {{ m.spec?.fee }}　滑点 {{ m.spec?.slip }}</p>
@@ -308,10 +391,40 @@ onUnmounted(() => clearInterval(timer))
           </section></template
         >
         <section v-if="tab === 1" class="panel">
-          <h2>EMA-ENTRY-01 · v1　现货研究</h2>
+          <h2>选择入场策略</h2>
+          <div class="choices">
+            <button
+              type="button"
+              v-for="t in templates"
+              :key="t.id"
+              :aria-pressed="t.id === params.strategy"
+              @click="params.strategy = t.id"
+            >
+              <b>{{ t.name }}</b
+              ><small>{{ t.description }}</small>
+            </button>
+          </div>
+          <h2>信号与退出参数</h2>
+          <div class="tools">
+            <template v-if="['trend', 'macd', 'EMA-ENTRY-01'].includes(params.strategy)">
+              <label>快线周期 <input v-model.number="params.fastPeriod" type="number" min="2" max="30" /></label>
+              <label>慢线周期 <input v-model.number="params.slowPeriod" type="number" min="3" max="60" /></label>
+              <label v-if="params.strategy === 'macd'"
+                >信号周期 <input v-model.number="params.signalPeriod" type="number" min="2" max="20"
+              /></label>
+            </template>
+            <template v-if="params.strategy === 'breakout'">
+              <label>前高周期 <input v-model.number="params.lookback" type="number" min="3" max="60" /></label>
+              <label>回踩期限（根）<input v-model.number="params.retest" type="number" min="1" max="12" /></label>
+            </template>
+            <label
+              >止损 % <input v-model.number="params.stopPct" type="number" min="0.2" max="10" step="0.1"
+            /></label>
+            <label>目标 R <input v-model.number="params.reward" type="number" min="1" max="5" step="0.1" /></label>
+          </div>
           <p>
-            30 根预热，首次启用不追单。上穿后 15 分钟内允许偏离 ±0.1%，止损 2%，目标 4%，毛 2R。ST-001
-            需要多周期数据，暂不可用。
+            信号收盘后 15 分钟内允许偏离
+            ±0.1%。每个标的同时启用一个策略，首次启用只预热。触发后进入交易计划，批准后等待新报价。
           </p>
           <div class="tools">
             <label
@@ -331,14 +444,14 @@ onUnmounted(() => clearInterval(timer))
             ><label>单边滑点 <input v-model="slip" inputmode="decimal" /></label>
           </div>
           <p>
-            按小数填写，0.001 表示 0.1%。A 自动、B 逐笔审核，各 1000 U。单笔风险上限 0.5%，组合 1%，日损
-            2%，每日最多 3 次。仅使用公开行情。
+            按小数填写，0.001 表示 0.1%。人工审批账户初始 1000 U。单笔风险上限 0.5%，组合 1%，日损 2%，每日最多 3
+            次。仅使用公开行情。
           </p>
           <div class="tools">
             <button
               class="btn primary"
               :disabled="!!live?.markets[symbol]?.enabled"
-              @click="act('bindings', { symbol, fee, slip, ...schedule, enabled: true })"
+              @click="act('bindings', { symbol, fee, slip, ...params, ...schedule, enabled: true })"
             >
               {{ live?.markets[symbol]?.enabled ? '已启用' : '校验并启用' }}</button><select
               v-model="days"
@@ -347,29 +460,30 @@ onUnmounted(() => clearInterval(timer))
               <option :value="0">最近 100 根</option>
               <option v-for="d in [7, 30, 60]" :key="d" :value="d">近 {{ d }} 天</option></select
             ><button class="btn" @click="replay('history')">历史回放</button
-            ><button class="btn" @click="replay('demo')">运行固定演示</button>
+            ><button class="btn" @click="change(4)">查看复盘</button>
+          </div>
+          <div v-if="live?.markets[symbol]?.enabled" class="tools">
+            <p>运行中 · {{ symbol }} · {{ nameOf(live.markets[symbol].spec?.strategy) }}</p>
+            <button class="btn" @click="change(0)">查看策略监控</button
+            ><button class="btn" @click="act('bindings', { symbol, enabled: false })">停用并取消待入场计划</button>
           </div>
           <article>
             <div class="tools">
-              <button class="btn" @click="act('strategies', { fee, slip, ...schedule })">另存参数版本</button>
+              <button class="btn" @click="act('strategies', { fee, slip, ...params, ...schedule })">
+                另存参数版本
+              </button>
               <select
-                aria-label="载入历史成本参数"
+                aria-label="载入策略版本"
                 @change="
                   (e) => {
                     const v = live?.versions[Number((e.target as HTMLSelectElement).value)]
-                    if (v) {
-                      fee = v.fee
-                      slip = v.slip
-                      intraday = v.cutoff != null
-                      cutoff = v.cutoff ?? 21
-                      exitHour = v.exitHour ?? 23
-                    }
+                    if (v) loadVersion(v)
                   }
                 "
               >
                 <option value="-1">载入历史参数</option>
                 <option v-for="(v, i) in live?.versions" :key="v.version" :value="i">
-                  v{{ v.version }} · 费率 {{ v.fee }} / 滑点 {{ v.slip }}
+                  v{{ v.version }} · {{ nameOf(v.strategy) }} · 费率 {{ v.fee }} / 滑点 {{ v.slip }}
                 </option>
               </select>
             </div>
@@ -397,23 +511,38 @@ onUnmounted(() => clearInterval(timer))
           </article>
         </section>
         <section v-if="tab === 2" class="panel">
-          <h2>交易计划 · 实时模拟</h2>
+          <h2>待审批 {{ pending.length }} · 批准后按下一笔有效报价模拟入场</h2>
           <p v-if="!live?.plans.length">暂无计划。演示和历史批次请到回测复盘查看。</p>
           <article v-for="p in live?.plans.slice().reverse()" :key="p.id">
-            <b>{{ p.symbol }} · {{ p.account }}　{{ p.status }}</b
+            <b>{{ p.symbol }} · {{ p.strategyName || 'EMA 上穿' }} · v{{ p.version || 1 }}　{{ p.status }}</b
             >　{{ time(p.end) }}　{{ p.reason }}
+            <p>{{ p.evidence }} · {{ p.reviewNote || '' }} 截止 {{ time(p.until) }}</p>
             <p>
               区间 {{ p.min }}～{{ p.max }}　数量 {{ p.qty || '—' }}　止损 {{ p.stop }}　目标 {{ p.target }}　风险
               {{ fmt(p.risk) }} U　净 R {{ fmt(p.netR) }}
             </p>
             <div v-if="p.status === '待审'" class="tools">
+              <input
+                v-model="notes[p.id]"
+                maxlength="300"
+                placeholder="审批备注（可选，随复盘导出）"
+                aria-label="审批备注"
+              />
               剩余 {{ Math.max(0, Math.ceil((p.until - now) / 1000)) }} 秒
               <button
                 v-for="d in ['approve', 'reject']"
                 :key="d"
                 class="btn"
                 :disabled="now >= p.until || !!error"
-                @click="act('review', { decision: d, planId: p.id, accountId: 'B', revision: p.revision })"
+                @click="
+                  act('review', {
+                    decision: d,
+                    reason: notes[p.id],
+                    planId: p.id,
+                    accountId: 'B',
+                    revision: p.revision,
+                  })
+                "
               >
                 {{ d === 'approve' ? '批准模拟' : '拒绝' }}
               </button>
@@ -427,12 +556,21 @@ onUnmounted(() => clearInterval(timer))
                 <option v-for="r in runs" :key="r.id" :value="r.id">
                   {{ r.mode }} · {{ time(r.at) }}
                 </option></select
-              ><button class="btn" @click="replay('demo')">运行固定演示</button
-              ><button class="btn" @click="download">导出流水 CSV</button>
+              ><button class="btn" @click="replay('demo')">旧版双账户演示</button
+              ><button class="btn primary" :disabled="report?.id !== selected" @click="download">
+                导出复盘 CSV
+              </button>
+              <button class="btn" :disabled="!bars.length || report?.id !== selected" @click="downloadBars">
+                导出所选标的 K 线 CSV
+              </button>
+              <button class="btn" @click="change(1)">新建回测</button>
+              <button class="btn" @click="loadReport(selected)">刷新报告</button>
             </div>
             <p>
-              {{ report?.mode }} · {{ bars.length }} 根 · {{ report?.signals.length }} 次上穿 ·
-              {{ report?.plans.length }} 个计划 · {{ report?.ledger.length }} 笔成交
+              {{ report?.mode }} · {{ reportSymbol }} ·
+              {{ nameOf(report?.markets[reportSymbol]?.spec?.strategy || report?.config?.strategy) }} ·
+              {{ bars.length }} 根 · {{ report?.signals.length }} 次触发 · {{ report?.plans.length }} 个计划 ·
+              {{ report?.ledger.length }} 笔成交
             </p>
             <p>
               {{
@@ -459,7 +597,7 @@ onUnmounted(() => clearInterval(timer))
               {{ report.markets[reportSymbol].base?.neutral }} · 仅作对照
             </p>
             <div v-if="path">
-              A 净值走势<svg viewBox="0 0 600 100">
+              净值走势<svg viewBox="0 0 600 100">
                 <polyline :points="path" stroke="#166650" fill="none" stroke-width="2" />
               </svg>
             </div>
@@ -481,8 +619,18 @@ onUnmounted(() => clearInterval(timer))
                 归档并新建批次
               </button>
             </div>
+            <p>审批通过后进入待成交。报价越界或超时会取消入场，已持仓可按下一次报价模拟全平。</p>
+            <article v-for="p in live?.plans.filter((x) => x.status === '已预留')" :key="p.id">
+              {{ p.symbol }} · {{ p.strategyName }} · 待成交　批准于 {{ time(p.approvedAt || 0) }}　数量
+              {{ p.qty }}　有效区间 {{ p.min }}～{{ p.max }}
+            </article>
             <article v-for="p in positions" :key="p.id">
-              {{ p.account }} · {{ p.symbol }}　{{ p.qty }}　止损 {{ p.stop }}　目标 {{ p.target }}
+              {{ p.symbol }} · {{ p.strategyName }}　{{ p.qty }}
+              <p>
+                开仓 {{ p.entry }} · 最新估值 {{ p.mark }} · 浮盈亏
+                {{ fmt(Number(p.mark) * Number(p.qty) - Number(p.basis)) }} U
+              </p>
+              　止损 {{ p.stop }}　目标 {{ p.target }}
               <button class="btn" :disabled="!!p.exit" @click="act('paper-exit', { positionId: p.id })">
                 {{ p.exit ? '等待报价' : '下次报价模拟全平' }}
               </button>
@@ -492,7 +640,14 @@ onUnmounted(() => clearInterval(timer))
             ><template v-if="s">
               <div class="stats">
                 <div v-for="a in s.accounts" :key="a.id">
-                  {{ a.id }} · {{ a.id === 'A' ? '自动' : '审核' }}　净值 (U)<strong>{{ fmt(a.equity) }}</strong>
+                  {{ a.id }} ·
+                  {{ a.id === 'A' ? (s.mode === '实时' ? '旧自动账户 · 只退出' : '回测对照') : '人工审批' }}　净值
+                  (U)<strong>{{ fmt(a.equity) }}</strong>
+                  <p>
+                    已平仓 {{ s.plans.filter((p) => p.account === a.id && p.status === '已平').length }} 笔　盈利
+                    {{ s.plans.filter((p) => p.account === a.id && Number(p.pnl) > 0).length }} 笔　亏损
+                    {{ s.plans.filter((p) => p.account === a.id && Number(p.pnl) < 0).length }} 笔
+                  </p>
                   <p>现金 {{ fmt(a.cash) }}　冻结 {{ fmt(a.frozen) }}　市值 {{ fmt(a.market) }}</p>
                   <p>
                     已实现 {{ fmt(a.realized) }}　浮盈亏 {{ fmt(+a.equity - 1000 - Number(a.realized)) }}　费用
@@ -506,6 +661,34 @@ onUnmounted(() => clearInterval(timer))
                 </div>
               </div>
               <section class="panel">
+                <h2>逐笔交易结果</h2>
+                <div class="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>标的 / 策略</th>
+                        <th>开仓时间</th>
+                        <th>买入价</th>
+                        <th>卖出价</th>
+                        <th>退出原因</th>
+                        <th>净盈亏 U</th>
+                        <th>实际 R</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="p in s.plans.filter((x) => x.status === '已平').reverse()" :key="p.id">
+                        <td>{{ p.symbol }} · {{ p.strategyName || 'EMA 上穿' }}</td>
+                        <td>{{ time(p.entryAt || 0) }}</td>
+                        <td>{{ p.entry }}</td>
+                        <td>{{ p.exitPrice }}</td>
+                        <td>{{ p.reason }}</td>
+                        <td>{{ fmt(p.pnl) }}</td>
+                        <td>{{ fmt(p.actualR) }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <p v-if="!s.plans.some((p) => p.status === '已平')">暂无已平仓交易</p>
                 <h2>成交流水</h2>
                 <div class="table-scroll">
                   <table>
@@ -544,7 +727,7 @@ onUnmounted(() => clearInterval(timer))
                 <h2>机会与审批轨迹</h2>
                 <article v-for="sig in s.signals" :key="sig.id">
                   <b>{{ sig.symbol }}　{{ time(sig.end) }}　参考 {{ sig.price }}</b>
-                  <p>EMA12 {{ fmt(sig.fast, 6) }} / EMA26 {{ fmt(sig.slow, 6) }}　{{ sig.id }}</p>
+                  <p>快线 {{ fmt(sig.fast, 6) }} / 慢线 {{ fmt(sig.slow, 6) }}　{{ sig.id }}</p>
                   <div v-for="p in s.plans.filter((x) => x.id.startsWith(sig.id + '/'))" :key="p.id">
                     <b>{{ p.account }} · {{ p.status }}</b
                     >　预计风险 {{ fmt(p.risk) }} U　净盈亏 {{ fmt(p.pnl) }}　实际 R {{ fmt(p.actualR) }}
@@ -562,6 +745,40 @@ onUnmounted(() => clearInterval(timer))
   </div>
 </template>
 <style scoped>
+.choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 12px;
+  margin: 16px 0 24px;
+}
+.choices button {
+  padding: 16px;
+  text-align: left;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: white;
+  color: var(--ink);
+  cursor: pointer;
+}
+.choices button[aria-pressed='true'] {
+  border-color: var(--green);
+  background: #e7f4ec;
+  color: var(--green);
+  box-shadow: inset 0 0 0 1px var(--green);
+}
+.choices small {
+  display: block;
+  line-height: 1.6;
+  margin-top: 8px;
+  color: var(--muted);
+}
+input[type='number'] {
+  width: 82px;
+}
+h2 + .tools {
+  margin-top: 16px;
+}
+
 .sim,
 fieldset {
   display: grid;

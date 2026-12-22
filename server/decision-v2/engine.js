@@ -1,3 +1,4 @@
+import { evaluate, parameters, names } from './strategies.js'
 import Decimal from 'decimal.js'
 
 const D = Decimal.clone({ precision: 36 })
@@ -12,13 +13,13 @@ const day = (at) => Math.floor((at + 8 * hour) / (24 * hour))
 
 export function createRun(mode = '实时', config = {}) {
   const accounts = {}
-  for (const id of mode === '历史' ? ['A'] : ['A', 'B']) {
+  for (const id of mode === '历史' ? ['A'] : mode === '实时' ? ['B'] : ['A', 'B']) {
     accounts[id] = { id, cash: '1000', fees: '0', peak: '1000', drawdown: '0', cool: 0, losses: 0, count: 0 }
   }
   return {
     mode,
     config: { ...defaults, ...config },
-    strategy: 'EMA-ENTRY-01@1',
+    strategy: (config.strategy ?? 'EMA-ENTRY-01') + '@1',
     accounts,
     markets: {},
     quotes: [],
@@ -105,6 +106,14 @@ function transition(s, p, status, at, reason = status) {
   p.revision++
   s.events.push({ id: p.id, at, status, reason, revision: p.revision, qty: p.qty, risk: p.risk })
 }
+export function migrateApprovals(s, at) {
+  for (const p of s.plans) {
+    if (p.status !== '已预留' || p.approvedAt) continue
+    const approved = s.events.find((e) => e.id === p.id && e.reason === '人工批准' && p.account === 'B')
+    if (approved) p.approvedAt = approved.at
+    else transition(s, p, '失效', at, '升级后停止自动入场')
+  }
+}
 export function cancel(s, at, reason, symbol) {
   for (const p of s.plans) if (pending(p) && (!symbol || symbol === p.symbol)) transition(s, p, '失效', at, reason)
 }
@@ -146,7 +155,13 @@ export function review(s, b, at) {
   const p = s.plans.find((x) => x.id === b.planId && x.account === 'B')
   if (!p || p.status !== '待审' || p.revision !== b.revision || b.accountId !== 'B')
     throw Error('已失效或版本冲突')
-  if (b.decision === 'reject') return transition(s, p, '拒绝', at, b.reason || '人工拒绝')
+  const note = String(b.reason ?? '')
+    .trim()
+    .slice(0, 300)
+  if (b.decision === 'reject') {
+    p.reviewNote = note
+    return transition(s, p, '拒绝', at, '人工拒绝')
+  }
   if (b.decision !== 'approve') throw Error('审核参数错误')
   const m = s.markets[p.symbol]
   if (m.error || !m.quoteAt || at - m.quoteAt > 10000) throw Error('无新鲜报价')
@@ -154,6 +169,8 @@ export function review(s, b, at) {
     throw Error('请等待计划生成后的区间内报价')
   const reason = size(s, p, at)
   if (reason) throw Error(reason)
+  p.reviewNote = note
+  p.approvedAt = at
   p.after = at
   transition(s, p, '已预留', at, '人工批准')
 }
@@ -163,10 +180,12 @@ export function closeBar(s, symbol, bar, at, allow = true) {
   const end = bar.t + hour
   if (end <= m.end) return
   if (m.end && m.end !== bar.t) throw Error('缺口 ' + m.end + ' → ' + bar.t)
-  const before = m.fast <= m.slow
+  const raw = { ...s.config, ...m.spec }
+  const config = { ...raw, ...parameters(raw) }
+  const previous = { fast: m.fast, slow: m.slow }
   const ema = (prev, n) => (m.n ? prev + ((+bar.c - prev) * 2) / (n + 1) : +bar.c)
-  m.fast = ema(m.fast, 12)
-  m.slow = ema(m.slow, 26)
+  m.fast = ema(m.fast, config.fastPeriod)
+  m.slow = ema(m.slow, config.slowPeriod)
   m.end = end
   m.n++
   m.bars.push(bar)
@@ -175,9 +194,10 @@ export function closeBar(s, symbol, bar, at, allow = true) {
     m.base[m.fast > m.slow ? 'long' : m.fast < m.slow ? 'short' : 'neutral']++
   }
   m.direction = m.fast > m.slow ? '多' : m.fast < m.slow ? '空' : '中性'
-  if (!allow || m.n <= 30 || !before || m.fast <= m.slow || s.paused || at >= end + 900000) return
+  const hit = evaluate(m, config, previous)
+  if (!allow || !hit || s.paused || at >= end + 900000) return
   if (s.signals.some((x) => x.symbol === symbol && x.end === end)) return
-  const id = [s.strategy, 'spot', symbol, end].join('/')
+  const id = [config.strategy + '@' + (config.version ?? 1), 'spot', symbol, end].join('/')
   s.signals.push({
     id,
     symbol,
@@ -185,14 +205,20 @@ export function closeBar(s, symbol, bar, at, allow = true) {
     at,
     source: m.source,
     bound: m.bound,
+    rangeStart: m.bars[0].t,
+    strategy: config.strategy,
+    reason: m.condition,
+    bar,
+    dea: m.dea,
+    dif: m.fast - m.slow,
     fast: m.fast,
     slow: m.slow,
     price: bar.c,
   })
-  const config = { ...s.config, ...m.spec }
+
   const price = D(bar.c)
   const down = (k) => floor(price.mul(k), config.tick).toString()
-  for (const account of Object.keys(s.accounts)) {
+  for (const account of s.mode === '实时' ? ['B'] : Object.keys(s.accounts)) {
     const p = {
       ...config,
       id: id + '/' + account,
@@ -203,8 +229,10 @@ export function closeBar(s, symbol, bar, at, allow = true) {
       until: end + 900000,
       min: price.mul('.999').toNearest(config.tick, D.ROUND_CEIL).toString(),
       max: down('1.001'),
-      stop: down('.98'),
-      target: down('1.04'),
+      stop: down(D(1).minus(D(config.stopPct).div(100))),
+      target: down(D(1).plus(D(config.stopPct).mul(config.reward).div(100))),
+      strategyName: names[config.strategy],
+      evidence: m.condition,
       revision: 0,
     }
     const reason = size(s, p, at)
@@ -222,11 +250,15 @@ function fill(s, p, price, at, reason) {
   a.cash = D(a.cash).plus(delta).toString()
   a.fees = D(a.fees).plus(fee).toString()
   if (buy) {
+    p.entry = String(price)
+    p.entryAt = at
     p.basis = delta.neg().toString()
     p.mark = String(price)
     a.count++
     if (p.exitHour != null) p.deadline = (day(at) * 24 - 8 + p.exitHour) * hour
   } else {
+    p.exitPrice = String(price)
+    p.closedAt = at
     p.pnl = delta.minus(p.basis).toString()
     p.actualR = D(p.pnl).div(p.risk).toString()
     a.losses = D(p.pnl).lt(0) ? a.losses + 1 : 0
@@ -278,6 +310,10 @@ export function quote(s, symbol, price, at, range = null) {
       )
   }
   for (const p of plans.filter(pending)) {
+    if (s.mode === '实时' && p.status === '已预留' && (p.account !== 'B' || !p.approvedAt)) {
+      transition(s, p, '失效', at, '缺少人工审批')
+      continue
+    }
     if (at <= p.after) continue
     const entry = D(price).mul(D(1).plus(p.slip)).toNearest(p.tick, D.ROUND_CEIL)
     if (D(price).lt(p.min) || entry.gt(p.max)) {

@@ -16,7 +16,7 @@ const rows = (bars) => bars.map(({ t, o, h, l, c, v }) => [t, o, h, l, c, v, t +
 const cross = [...warm, bar(30, 100)]
 const free = { fee: '0', slip: '0', step: '0.01' }
 function start() {
-  const s = createRun('实时', free)
+  const s = createRun('固定演示', free)
   for (const b of cross) closeBar(s, btc, b, b.t + hour)
   return s
 }
@@ -194,7 +194,9 @@ test('独立 SQLite 重启、租约和重复审批幂等', async (t) => {
     other.close()
   }
   await f.tick(5000, 100)
-  const p = (await f.send('plans'))[1]
+  assert.equal((await f.send('ledger')).length, 0)
+  assert.equal((await f.send('plans')).length, 1)
+  const p = (await f.send('plans'))[0]
   const body = { requestId: 'ok', planId: p.id, accountId: 'B', revision: 1, decision: 'approve' }
   await Promise.all([f.send('review', body), f.send('review', body)])
   await assert.rejects(f.send('review', { ...body, decision: 'reject' }), /冲突/)
@@ -206,13 +208,13 @@ test('独立 SQLite 重启、租约和重复审批幂等', async (t) => {
   await f.tick(7000, 98)
   const s = await f.send('status')
   assert.equal(s.signals.length, 1)
-  assert.equal(s.ledger.length, 4)
+  assert.equal(s.ledger.length, 2)
   assert.deepEqual(
     s.accounts.map((a) => a.cash),
-    ['995.24', '995.24'],
+    ['995.24'],
   )
   const db = new DatabaseSync(f.file, { readOnly: true })
-  assert.equal(db.prepare('select count(*) n from ledger_entries').get().n, 4)
+  assert.equal(db.prepare('select count(*) n from ledger_entries').get().n, 2)
   db.close()
 })
 test('移除自选后不再新增，保留已有仓位退出', async (t) => {
@@ -221,12 +223,13 @@ test('移除自选后不再新增，保留已有仓位退出', async (t) => {
   await f.bind()
   await f.tick(3000, 100)
   await f.tick(5000, 100)
+  await approve(f)
   f.unwatch()
   await f.tick(7000, 98)
   const s = await f.send('status')
   assert.equal(s.markets[btc].enabled, false)
   assert.equal(s.ledger.length, 2)
-  assert.equal(s.plans[1].status, '失效')
+  assert.equal(s.plans[0].status, '已平')
 })
 test('断网不成交，固定演示与实时隔离', async (t) => {
   const f = fixture()
@@ -263,6 +266,7 @@ test('停用、暂停后方可归档；批次资金、成本、账本相互隔�
   await f.bind()
   await f.tick(3000, 100)
   await f.tick(5000, 100)
+  await approve(f)
   await f.tick(8000, 98)
   await assert.rejects(f.send('runs', { requestId: 'bad' }))
   await f.send('pause', { requestId: 'pause', paused: true })
@@ -273,9 +277,9 @@ test('停用、暂停后方可归档；批次资金、成本、账本相互隔�
   assert.equal((await f.send('status')).accounts[0].cash, '1000')
   const db = new DatabaseSync(f.file, { readOnly: true })
   const archived = JSON.parse(db.prepare("select body from runs where id!='live'").get().body)
-  assert.equal(archived.accounts.A.cash, '995.24')
+  assert.equal(archived.accounts.B.cash, '995.24')
   assert.equal(archived.ledger.length, 2)
-  assert.equal(db.prepare('select count(*) n from quotes').get().n, 2)
+  assert.equal(db.prepare('select count(*) n from quotes').get().n, 3)
   db.close()
 })
 test('离线 CSV 校验、重复冲突隔离、未知标的禁用', async (t) => {
@@ -318,7 +322,7 @@ test('账户日损触限后锁定，跨日保留冷静期，恢复后退出不�
   assert.equal(copy.accounts.A.start, a.cash)
 })
 test('仅剩一笔的日损预算先预留后拦截，取消准确释放', () => {
-  const s = createRun('实时', free)
+  const s = createRun('固定演示', free)
   for (const k of [btc, 'ETHUSDT']) for (const b of warm) closeBar(s, k, b, b.t + hour)
   const a = s.accounts.A
   quote(s, btc, 99, end - 1)
@@ -425,4 +429,77 @@ test('按北京时间限制新增，在指定整点后的首个报价退出', ()
   quote(s, btc, 101, end + 2 * hour + 1)
   assert.equal(s.ledger[1].reason, '定时退出')
   assert.equal(replay(btc, cross, { ...free, cutoff: 10, exitHour: 11 }).plans[0].status, '拦截')
+})
+
+async function approve(f) {
+  const p = (await f.send('plans'))[0]
+  await f.send('review', {
+    planId: p.id,
+    revision: p.revision,
+    decision: 'approve',
+    accountId: 'B',
+    requestId: 'approve',
+  })
+  await f.tick(6000, 100)
+}
+test('实时计划在审批前、重启后和拒绝后均无订单', async (t) => {
+  const f = fixture()
+  t.after(f.close)
+  await f.bind()
+  await f.tick(3000, 100)
+  await f.tick(5000, 100)
+  f.restart()
+  const [p] = await f.send('plans')
+  assert.equal(p.status, '待审')
+  await f.send('review', {
+    planId: p.id,
+    revision: p.revision,
+    decision: 'reject',
+    accountId: 'B',
+    requestId: 'reject',
+  })
+  await f.tick(6000, 100)
+  assert.deepEqual(await f.send('ledger'), [])
+})
+test('趋势跟随等待回调，突破回踩不能在突破当根追入', () => {
+  const bars = [...warm, bar(30, 101), { ...bar(31, 99.12), o: 100, h: 101, l: 99 }, bar(32, 101)]
+  const run = (strategy, data) => replay(btc, data, { ...free, strategy })
+  assert.equal(run('trend', cross).signals.length, 0)
+  assert.equal(run('trend', bars).signals.at(-1)?.end, end + 2 * hour)
+  assert.equal(run('breakout', cross).signals.length, 0)
+  const b = run('breakout', [...cross, { ...bar(31, 100), o: 99.5 }])
+  assert.equal(b.signals[0].end, end + hour)
+  assert.match(b.signals[0].reason, /回踩/)
+})
+test('MACD 与看涨吞没独立判断并冻结止损和目标', () => {
+  const data = [...warm, bar(30), bar(31), bar(32), bar(33), bar(34, 100)]
+  assert.equal(replay(btc, data, { strategy: 'macd' }).signals.length, 1)
+  const bars = [...warm.slice(0, -1), { ...bar(29), o: 100, h: 100 }, cross.at(-1)]
+  const s = replay(btc, bars, { strategy: 'candle', stopPct: 1, reward: 3 })
+  assert.equal(s.plans[0].stop, '99')
+  assert.equal(s.plans[0].target, '103')
+  assert.equal(replay(btc, cross, { strategy: 'candle' }).signals.length, 0)
+})
+test('旧版自动预留升级后失效，已成交仓位仍可退出', async () => {
+  const { migrateApprovals } = await import('./engine.js')
+  const s = start()
+  s.mode = '实时'
+  migrateApprovals(s, end + 1)
+  quote(s, btc, 100, end + 2)
+  assert.equal(s.plans[0].status, '失效')
+  assert.equal(s.ledger.length, 0)
+  const held = start()
+  quote(held, btc, 100, end + 1)
+  held.mode = '实时'
+  migrateApprovals(held, end + 2)
+  quote(held, btc, 104, end + 3)
+  assert.equal(held.plans[0].status, '已平')
+})
+test('复盘 CSV 包含拒绝和已平交易、审批、指标及净收益', async () => {
+  const { reviewCsv } = await import('./export.js')
+  const s = demo()
+  const csv = reviewCsv({ ...s, accounts: Object.values(s.accounts) })
+  assert.equal(csv.split('\r\n').length, 3)
+  for (const value of ['触发依据', 'EMA12 上穿 EMA26', '-4.76', '价格越界', '预计净R', '实际R'])
+    assert.ok(csv.includes(value))
 })

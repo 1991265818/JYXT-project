@@ -1,3 +1,5 @@
+import { reviewCsv } from './export.js'
+import { parameters } from './strategies.js'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -8,6 +10,7 @@ import {
   cancel,
   closeBar,
   createRun,
+  migrateApprovals,
   demo,
   expire,
   hour,
@@ -84,7 +87,7 @@ function costs(b) {
     )
       throw Error('请选择有效的北京时间开仓截止和退出整点')
   }
-  return { fee: String(fee), slip: String(slip), cutoff, exitHour }
+  return { ...parameters(b), fee: String(fee), slip: String(slip), cutoff, exitHour }
 }
 function csvBars(csv, symbol, at) {
   const [header, ...lines] = csv.trim().split(/\r?\n/)
@@ -179,7 +182,9 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
     }
   }
   tx(() => {
-    if (!get('live')) save({ ...createRun(), id: 'live', created: now() })
+    const live = get('live') ?? { ...createRun(), id: 'live', created: now() }
+    migrateApprovals(live, now())
+    save(live)
   })
   let stopped = false,
     busy = false
@@ -331,6 +336,7 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
     }
     const s = replay(k, bars, costs(b))
     s.markets[k].source = source
+    for (const sig of s.signals) sig.source = source
     return s
   }
   async function action(path, b) {
@@ -342,7 +348,7 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
       )
     )
       throw Error('不能指定资金、时间或成交')
-    if (b.strategy && b.strategy !== 'EMA-ENTRY-01') throw Error('当前仅支持 EMA-ENTRY-01')
+    parameters(b)
     if (path === 'replays' && b.mode === 'preview') {
       if (!symbols.includes(k)) throw Error('标的无效')
       const bars = csvBars(b.csv, k, now())
@@ -463,6 +469,11 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
             s.quotes = db
               .prepare('SELECT symbol,at,price FROM quotes WHERE batch=? ORDER BY at DESC LIMIT 1000')
               .all(s.batch)
+          }
+          if (path === 'status' && new URL(request.url).searchParams.get('format') === 'csv') {
+            return new Response(reviewCsv(report(s)), {
+              headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Cache-Control': 'no-store' },
+            })
           }
           const results = {
             status: () => report(s),

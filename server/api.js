@@ -1,3 +1,5 @@
+import { lazyContract } from './st001/service.js'
+import { futuresReader } from './st001/feed.js'
 import { lazySimulation, spotReader } from './decision-v2/service.js'
 import { createDecision } from './decision.js'
 import { publicWatchlistHandler } from './public-watchlist.js'
@@ -152,7 +154,13 @@ export function createApiMiddleware({ env, databaseFile, openWebSocket }) {
     read: spotReader(env, transport, directTransport),
     watch: () => getDatabase().publicWatchlist.list('spot'),
   })
+  const contracts = process.env.DECISION_SIM_DISABLED === '1' ? null : lazyContract({
+    file: databaseFile === ':memory:' ? databaseFile : join(dirname(databaseFile), 'decision-st001.sqlite'),
+    read: futuresReader(env, transport, directTransport),
+    watch: () => getDatabase().publicWatchlist.list('usdm'),
+  })
   const handlers = new Map([
+    ...(contracts?.handlers ?? []),
     ...(simulation?.handlers ?? []),
     ...['settings','diagnostics','account-check'].map(name => ['/api/system/'+name,systemSettings]),
     ['/api/monitor/exchange-clocks', request => {
@@ -312,7 +320,9 @@ export function createApiMiddleware({ env, databaseFile, openWebSocket }) {
       }
     }
   }
+  let streamsClosing
   function closeStreams() {
+    if(streamsClosing)return streamsClosing
     simulation?.close()
     legacyDecision.close()
     liveNews.close()
@@ -327,16 +337,17 @@ export function createApiMiddleware({ env, databaseFile, openWebSocket }) {
     fundingOrderWs.close()
     fundingExitWs.close()
     spotWs.close()
-    return Promise.all([fundingLive.close(), funding.close(), alpha.close()])
+    return streamsClosing=Promise.all([contracts?.close(),fundingLive.close(), funding.close(), alpha.close()])
   }
   middleware.closeStreams = closeStreams
   middleware.startNews = liveNews.start
-  middleware.close = async () => {
+  let closing
+  middleware.close = () => closing ??= (async () => {
     await Promise.all([localAccount?.close(), monitor.close(), copy.close(), hyperliquidTrading.close(), paperCopy.close(), settlement.close(),
       closeMail?.close(), closeStreams()])
     database?.close()
     database = undefined
     return Promise.all([fundingOrderRest.close(), transport.close(), directTransport.close()])
-  }
+  })()
   return middleware
 }

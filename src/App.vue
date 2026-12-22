@@ -30,6 +30,7 @@ import MarketConsultation from './components/MarketConsultation.vue'
 import LiveNewsAlert from './components/LiveNewsAlert.vue'
 import { useLiveNews } from './live-news'
 import DecisionDesk from './components/SimulationDesk.vue'
+import ContractDesk from './components/ContractDesk.vue'
 import PublicMarket from './components/PublicMarket.vue'
 import CopyPnl from './components/CopyPnl.vue'
 import TradingDesk from './components/TradingDesk.vue'
@@ -43,7 +44,12 @@ const FundingMonitor = defineAsyncComponent(() => import('./components/FundingMo
 const FundingArbitrage = defineAsyncComponent(() => import('./components/FundingArbitrage.vue'))
 
 const nav = [
-  { id: 'decision', name: '交易决策与复盘', icon: DataAnalysis },
+  { id: 'decision', name: '策略配置', icon: Compass },
+  { id: 'decision-monitor', name: '策略监控', icon: DataLine },
+  { id: 'decision-plans', name: '交易计划与审批', icon: Tickets },
+  { id: 'decision-orders', name: '模拟交易单', icon: Lightning },
+  { id: 'decision-review', name: '回测复盘', icon: DataAnalysis },
+  { id: 'decision-legacy', name: '历史人工记录', icon: Reading },
   { id: 'monitor', name: '带单监控', icon: DataAnalysis },
   { id: 'paper-copy', name: '策略验证', icon: Tickets },
   { id: 'openings', name: '持仓异动', icon: Lightning },
@@ -61,7 +67,7 @@ const nav = [
 ] as const
 type Section = (typeof nav)[number]['id']
 const groups = [
-  {name:'交易决策', ids:['decision']},
+  {name:'交易决策', ids:['decision','decision-monitor','decision-plans','decision-orders','decision-review','decision-legacy']},
   {name:'带单管理', ids:['monitor','paper-copy','openings']},
   {name:'资讯管理', ids:['consultation','news-settings']},
   {name:'市场行情', ids:['prices','alpha-perpetuals']},
@@ -71,7 +77,9 @@ const groups = [
 ].map(group => ({...group, items:nav.filter(item=>group.ids.includes(item.id))}))
 const expandedGroups = ref<string[]>([])
 function toggleGroup(name:string) { expandedGroups.value = expandedGroups.value.includes(name) ? expandedGroups.value.filter(x=>x!==name) : [name] }
+const decisionPages=['decision-monitor','decision','decision-plans','decision-orders','decision-review','decision-legacy'] as const
 const strategySymbol = ref('')
+const decisionMarket = ref('usdm')
 const initialView = new URLSearchParams(location.search).get('view')
 const active = ref<Section>(initialView === 'alpha-perpetuals' || initialView === 'consultation' || initialView === 'openings'
   ? initialView : initialView === 'adjustments' ? 'openings' : 'monitor')
@@ -367,8 +375,13 @@ onUnmounted(() => {
           :initial-tab="initialView === 'openings' ? 'opening' : initialView === 'adjustments' ? 'adjustment' : undefined"
           @paper-copy="openPaperCopy" />
         <MarketConsultation v-if="active === 'consultation'" ref="consultation" :live="liveNews" :initial-symbol="newsSymbol" />
-        <DecisionDesk v-if="active === 'decision'" :initial="strategySymbol" @consumed="strategySymbol=''" />
-        <template v-if="active === 'prices'"><PublicMarket @strategy="strategySymbol=$event; active='decision'" /></template>
+        <div v-if="active.startsWith('decision') && active!=='decision-legacy'" style="display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap">
+          <button class="btn" :class="{primary:decisionMarket==='usdm'}" @click="decisionMarket='usdm'">U 本位 · ST-001</button>
+          <button class="btn" :class="{primary:decisionMarket==='spot'}" @click="decisionMarket='spot'">现货 · 单周期策略</button>
+        </div>
+        <ContractDesk v-if="active.startsWith('decision') && active!=='decision-legacy' && decisionMarket==='usdm'" :page="decisionPages.findIndex(id=>id===active)" @navigate="active=decisionPages[$event]" :initial="strategySymbol" @consumed="strategySymbol=''" />
+        <DecisionDesk v-else-if="active.startsWith('decision')" :page="decisionPages.findIndex(id=>id===active)" @navigate="active=decisionPages[$event]" :initial="strategySymbol" @consumed="strategySymbol=''" />
+        <template v-if="active === 'prices'"><PublicMarket @strategy="(symbol,market)=>{strategySymbol=symbol;decisionMarket=market; active='decision';expandedGroups=['交易决策']}" /></template>
         <AlphaPerpetuals v-if="active === 'alpha-perpetuals'" />
         <FundingArbitrage v-if="active === 'funding-arbitrage'" :key="scope" :live="liveFunding"
           :session="futuresAccess ? session : null" :token="futuresAccess ? token : ''" @positions="openBinanceFutures()" />
