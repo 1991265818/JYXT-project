@@ -5,7 +5,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { indicators } from '../decision.js'
-import { balance, cancel, closeBar, createRun, demo, hour, quote, replay, review, validate } from './engine.js'
+import {
+  balance,
+  cancel,
+  closeBar,
+  createRun,
+  demo,
+  hour,
+  quote,
+  replay,
+  review,
+  validate,
+} from './engine.js'
 import { createSimulation, spotReader } from './service.js'
 
 const btc = 'BTCUSDT',
@@ -502,4 +513,65 @@ test('复盘 CSV 包含拒绝和已平交易、审批、指标及净收益', asy
   assert.equal(csv.split('\r\n').length, 3)
   for (const value of ['触发依据', 'EMA12 上穿 EMA26', '-4.76', '价格越界', '预计净R', '实际R'])
     assert.ok(csv.includes(value))
+})
+
+test('同标的独立监控、周期校验、跨重启和单独停用', async (t) => {
+  const f = fixture()
+  t.after(() => f.close())
+  await f.bind()
+  const b = { symbol: btc, independent: true, strategy: 'breakout', enabled: true }
+  await f.send('bindings', { ...b, requestId: 'second' })
+  await assert.rejects(f.send('bindings', { ...b, requestId: 'duplicate' }))
+  await assert.rejects(f.send('bindings', { ...b, interval: '2m', requestId: 'bad' }))
+  f.restart()
+  await f.tick(3500, 100)
+  const snapshot = await f.send('status')
+  const key = btc + ':breakout:1h'
+  assert.equal(snapshot.markets[key].end, end)
+  assert.equal(snapshot.markets[btc].end, end)
+  assert.equal(snapshot.markets[key].level.price, 99)
+  await f.send('bindings', { ...b, enabled: false, requestId: 'disable' })
+  const { markets } = await f.send('status')
+  assert.equal(markets[key].enabled, false)
+  assert.equal(markets[btc].enabled, true)
+})
+test('15m/1h/4h/日线突破回踩均使用对应收盘时刻和原压力位止损', () => {
+  for (const [interval, ms] of Object.entries({
+    '15m': hour / 4,
+    '1h': hour,
+    '4h': 4 * hour,
+    '1d': 24 * hour,
+  })) {
+    const s = createRun('实时', free)
+    s.markets[btc] = { bars: [], n: 0, spec: { strategy: 'breakout', interval } }
+    const bars = [...cross, { ...bar(31, 100), o: 99.5 }]
+    bars.forEach((b, i) => closeBar(s, btc, { ...b, t: i * ms }, (i + 1) * ms))
+    assert.equal(s.plans[0].end, 32 * ms)
+    assert.equal(s.plans[0].stop, '99')
+    assert.match(s.plans[0].evidence, /均量/)
+  }
+})
+
+test('日线过滤，4h 拐点须右侧两根收盘，浮盈才上移止损', async () => {
+  const { trendContext, trail } = await import('./bindings.js')
+  const days = Array.from({ length: 25 }, (_, i) => ({ t: i * 24 * hour, c: 100 + i }))
+  const four = [10, 11, 14, 11, 9, 6, 9, 12, 16, 12, 10, 8, 11, 12].map((c, i) => ({
+    t: 24 * 24 * hour + i * 4 * hour,
+    c,
+    h: c + 1,
+    l: c - 1,
+  }))
+  const at = four.at(-1).t + 4 * hour
+  assert.ok(trendContext(days, four, at - 1).reason)
+  assert.ok(trendContext(days.slice().reverse(), four, at).reason)
+  const context = trendContext(days, four, at)
+  assert.equal(context.reason, '')
+  assert.equal(context.support, 7)
+  const plan = { entry: '10', stop: '5' }
+  trail(plan, 7, 9)
+  assert.equal(plan.stop, '5')
+  trail(plan, 7, 11)
+  trail(plan, 6, 12)
+  assert.equal(plan.stop, '7')
+  assert.equal(plan.initialStop, '5')
 })

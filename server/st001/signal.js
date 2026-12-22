@@ -1,3 +1,4 @@
+import { trendContext } from '../decision-v2/bindings.js'
 import { evaluate as evaluateEntry } from '../decision-v2/strategies.js'
 
 export const step = 300000
@@ -78,10 +79,11 @@ const rising = (p, d) => p.length >= 2 && d * (p.at(-1).price - p.at(-2).price) 
 export function evaluate(m, at) {
   const frames = m.frames
   for (const [k, period] of Object.entries(periods)) {
-    if (!(frames[k]?.n >= 250) || frames[k].end !== boundary(at, period)) throw Error(k + ' 数据不足或闭线未到齐')
+    if (!(frames[k]?.n >= 250) || frames[k].end !== boundary(at, period))
+      throw Error(k + ' 数据不足或闭线未到齐')
   }
   if (m.config?.strategy && m.config.strategy !== 'ST-001') {
-    const hourly = frames['1h']
+    const hourly = frames[m.config.interval ?? '1h']
     const state = (m.entryState ??= { n: 0 })
     let triggered = false
     for (const bar of hourly.rows) {
@@ -92,11 +94,15 @@ export function evaluate(m, at) {
       state.n++
       state.end = bar.end
       state.bars = hourly.rows.filter((row) => row.end <= bar.end)
+      if (m.config.multi) state.context = trendContext(frames['1d'].rows, frames['4h'].rows, bar.end)
       triggered = evaluateEntry(state, m.config, previous) && bar.end === at
     }
     const bar = hourly.rows.at(-1),
       price = bar.c
-    const stop = price * (1 - m.config.stopPct / 100)
+    const stop =
+      triggered && (m.config.multi || m.config.strategy === 'breakout')
+        ? state.support
+        : price * (1 - m.config.stopPct / 100)
     return (m.view = {
       at,
       d: 1,

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
-import { strategies, defaults } from './entryStrategies'
+import { strategies, defaults, ticker, timeframe } from './entryStrategies'
 import EntryFields from './EntryFields.vue'
 import './styles/entry-dialog.css'
 
@@ -144,10 +144,12 @@ const config = ref<Config>({ cost: 10, funding: 0, fixed: 0, cutoff: 23, delay: 
 const entry = ref({ ...defaults })
 const dialog = ref<HTMLDialogElement>()
 const costDefaults = { cost: 10, funding: 0, fixed: 0, cutoff: 23, delay: 3 }
+const editing = ref('')
 function configure(key?: string) {
+  editing.value = key ?? ''
   notice.value = ''
-  if (key) symbol.value = key
-  const saved = batch.value?.markets[symbol.value]?.config
+  if (key) symbol.value = ticker(key)
+  const saved = batch.value?.markets[editing.value]?.config
   entry.value = { ...defaults }
   if (saved) {
     const {
@@ -159,8 +161,21 @@ function configure(key?: string) {
       retest = 5,
       stopPct = 2,
       reward = 2,
+      interval = '1h',
+      multi = false,
     } = saved
-    entry.value = { strategy, fastPeriod, slowPeriod, signalPeriod, lookback, retest, stopPct, reward }
+    entry.value = {
+      strategy,
+      fastPeriod,
+      slowPeriod,
+      signalPeriod,
+      lookback,
+      retest,
+      stopPct,
+      reward,
+      interval,
+      multi,
+    }
   }
   config.value = { ...costDefaults, ...saved }
   const localInput = (at?: number) => (at ? new Date(at + 28800000).toISOString().slice(0, 16) : '')
@@ -196,7 +211,7 @@ function announce(s: Batch) {
       if (localStorage.getItem(plan.id)) continue
       localStorage.setItem(plan.id, 'seen')
     } catch {}
-    notification.value = plan.symbol + ' · ' + (plan.d === 1 ? '做多' : '做空') + '计划待审批'
+    notification.value = ticker(plan.symbol) + ' · ' + (plan.d === 1 ? '做多' : '做空') + '计划待审批'
   }
   if (!s.plans.some((p) => p.state === 'PENDING')) notification.value = ''
 }
@@ -206,7 +221,7 @@ const time = (at?: number) =>
 const fmt = (x?: number | string | null) =>
   x == null ? '—' : Number(x).toLocaleString('zh-CN', { maximumFractionDigits: 5 })
 const side = (d: number) => (d === 1 ? '多' : d === -1 ? '空' : '中性')
-const current = computed(() => batch.value?.markets[symbol.value])
+const current = computed(() => batch.value?.markets[editing.value])
 const pending = computed(() => batch.value?.plans.filter((p) => p.state === 'PENDING') || [])
 const items = computed(
   () =>
@@ -249,7 +264,7 @@ watch(
   { immediate: true },
 )
 onMounted(() => {
-  if (props.initial) configure(props.initial)
+  if (props.initial) configure()
   emit('consumed')
   timer = window.setInterval(() => {
     now.value = Date.now()
@@ -311,7 +326,8 @@ async function act(action: string, body: object = {}) {
       </p>
       <div v-for="(m, k) in batch.markets" :key="k">
         <p>
-          {{ k }} · {{ m.enabled ? '已绑定' : '已停用' }}　上次成功 {{ time(m.lastSuccess) }}　下次
+          {{ ticker(k) }} · {{ strategyName(m.config.strategy) }} {{ m.config.interval }} ·
+          {{ m.enabled ? '已绑定' : '已停用' }}　上次成功 {{ time(m.lastSuccess) }}　下次
           {{ batch.scanning && m.enabled ? time(m.next) : '暂停' }}　漏扫 {{ time(m.missed) }}
         </p>
         <p v-if="m.error" class="bad" role="alert">
@@ -335,12 +351,12 @@ async function act(action: string, body: object = {}) {
 
           <div class="fields">
             <label
-              >标的<select v-model="symbol" @change="configure()">
+              >标的<select v-model="symbol" :disabled="!!editing" @change="configure()">
                 <option v-for="k in symbols" :key="k">{{ k }}</option></select
               ><small>请先在对应市场关注该交易对。</small></label
             >
           </div>
-          <EntryFields v-model="entry" />
+          <EntryFields v-model="entry" :locked="!!editing" />
           <h3>扫描与开仓时段 · 北京时间</h3>
           <div class="fields">
             <label
@@ -367,46 +383,35 @@ async function act(action: string, body: object = {}) {
               ></label
             >
           </div>
-          <h3>模拟交易成本</h3>
-          <div class="fields">
-            <label
-              >往返手续费与滑点（基点）<input
-                type="number"
-                v-model.number="config.cost"
-                min="0"
-                max="200"
-              /><small>开平仓合计，10 基点相当于名义金额的 0.1%。</small></label
-            >
-            <label
-              >预计资金费（基点）<input
-                type="number"
-                v-model.number="config.funding"
-                min="0"
-                max="200"
-              /><small>预计持仓期间支付的资金费，1 基点为 0.01%。</small></label
-            >
-            <label
-              >固定往返成本（每单位）<input
-                type="number"
-                v-model.number="config.fixed"
-                min="0"
-                max="10000"
-              /><small
-                >填 0 按基点计费。正数替代前两项，{{
-                  market === 'coinm' ? '按每张合约计 USD' : '按每枚标的计 USDT'
-                }}。</small
-              ></label
-            >
-          </div>
-          <p>保存配置后开始监控，每个标的启用一个策略。</p>
+          <p>同一标的可添加不同策略，突破回踩可按周期分别添加。更换策略或周期请使用「添加策略」。</p>
           <div class="dialog-actions">
             <button
               class="btn primary"
-              @click="act('bind', { ...controls, symbol, enabled: true, replace: !!current?.enabled })"
+              @click="
+                act('bind', {
+                  ...controls,
+                  symbol,
+                  independent: !editing || editing.includes(':'),
+                  enabled: true,
+                  replace: !!current?.enabled,
+                })
+              "
             >
               保存并启用
             </button>
-            <button v-if="current?.enabled" class="btn" @click="act('bind', { symbol, enabled: false })">
+            <button
+              v-if="current?.enabled"
+              class="btn"
+              @click="
+                act('bind', {
+                  symbol,
+                  strategy: entry.strategy,
+                  interval: entry.interval,
+                  independent: editing.includes(':'),
+                  enabled: false,
+                })
+              "
+            >
               停用策略
             </button>
           </div>
@@ -422,7 +427,7 @@ async function act(action: string, body: object = {}) {
               {{ batch.paused ? '恢复新增风险' : '暂停新增风险' }}
             </button>
             <button class="btn" @click="act('scan')">检查到期任务</button
-            ><button class="btn primary" @click="configure()">配置策略</button>
+            ><button class="btn primary" @click="configure()">添加策略</button>
           </div>
           <p>任一暂停开关都会撤销未成交计划，持仓退出仍继续跟踪。</p>
         </section>
@@ -441,8 +446,8 @@ async function act(action: string, body: object = {}) {
             </thead>
             <tbody>
               <tr v-for="(m, k) in batch.markets" :key="k">
-                <td>{{ k }}</td>
-                <td>{{ strategyName(m.config.strategy) }}</td>
+                <td>{{ ticker(k) }}</td>
+                <td>{{ strategyName(m.config.strategy) }} · {{ timeframe(m.config) }}</td>
                 <td>
                   {{ m.enabled ? (m.error ? '异常' : states[m.view.state] || m.view.state) : '已停用' }}
                 </td>
@@ -458,7 +463,7 @@ async function act(action: string, body: object = {}) {
               </tr>
             </tbody>
           </table>
-          <p v-if="!Object.keys(batch.markets).length">暂无策略。点击配置策略添加监控。</p>
+          <p v-if="!Object.keys(batch.markets).length">暂无策略。点击「添加策略」开始监控。</p>
         </section>
       </template>
       <section v-if="page >= 1 && batch" class="panel">
@@ -471,7 +476,8 @@ async function act(action: string, body: object = {}) {
         <p v-if="!items.length">暂无记录</p>
         <article v-for="p in items" :key="p.id">
           <h2>
-            {{ p.symbol }} · {{ strategyName(p.config?.strategy) }} · {{ side(p.d) }} · {{ states[p.state] }}
+            {{ ticker(p.symbol) }} · {{ strategyName(p.config?.strategy) }} {{ p.config?.interval }} ·
+            {{ side(p.d) }} · {{ states[p.state] }}
             <span v-if="p.evidence.score != null">· {{ p.evidence.score }} / 10</span>
           </h2>
           <p>

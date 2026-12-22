@@ -1,3 +1,4 @@
+import { asset, trail, durations, trendContext } from '../decision-v2/bindings.js'
 import { evaluate, parameters, names } from './strategies.js'
 import Decimal from 'decimal.js'
 
@@ -33,12 +34,12 @@ export function createRun(mode = '实时', config = {}) {
   }
 }
 
-export function validate(rows, at) {
+export function validate(rows, at, period = hour) {
   const bars = []
   for (const row of rows) {
     const [t, o, h, l, c, v, end] = row
-    if (!Number.isSafeInteger(t) || t < 0 || t % hour || end !== t + hour - 1) throw Error('小时边界无效')
-    if (t + hour > at) continue
+    if (!Number.isSafeInteger(t) || t < 0 || t % period || end !== t + period - 1) throw Error('K 线边界无效')
+    if (t + period > at) continue
     if (
       ![o, h, l, c, v].every((x) => /^\d{1,15}(\.\d{1,18})?$/.test(String(x))) ||
       +l <= 0 ||
@@ -52,7 +53,7 @@ export function validate(rows, at) {
       if (JSON.stringify(bar) !== JSON.stringify(last)) throw Error('重复数据冲突 ' + t)
       continue
     }
-    if (last && last.t + hour !== t) throw Error('缺口或乱序 ' + (last.t + hour) + ' → ' + t)
+    if (last && last.t + period !== t) throw Error('缺口或乱序 ' + (last.t + period) + ' → ' + t)
     bars.push(bar)
   }
   if (bars.length < 30) throw Error('预热不足 30 根')
@@ -115,7 +116,8 @@ export function migrateApprovals(s, at) {
   }
 }
 export function cancel(s, at, reason, symbol) {
-  for (const p of s.plans) if (pending(p) && (!symbol || symbol === p.symbol)) transition(s, p, '失效', at, reason)
+  for (const p of s.plans)
+    if (pending(p) && (!symbol || symbol === p.symbol)) transition(s, p, '失效', at, reason)
 }
 export function expire(s, at) {
   for (const p of s.plans) if (pending(p) && at >= p.until) transition(s, p, '失效', at, '已到期')
@@ -129,7 +131,11 @@ function size(s, p, at) {
   if (a.count >= 3) return '当日已开仓 3 次'
   if (a.cool > at) return '亏损冷静期'
   if (D(p.min).gt(p.max) || D(p.stop).lte(0)) return '价格刻度不满足条件'
-  if (s.plans.some((x) => x !== p && x.account === a.id && x.symbol === p.symbol && (open(x) || pending(x))))
+  if (
+    s.plans.some(
+      (x) => x !== p && x.account === a.id && asset(x.symbol) === asset(p.symbol) && (open(x) || pending(x)),
+    )
+  )
     return '同标的已有持仓或计划'
   const budget = D.min(
     equity.mul('.005'),
@@ -143,7 +149,10 @@ function size(s, p, at) {
     loss = unit.minus(proceeds(p, p.stop)),
     gain = proceeds(p, p.target).minus(unit)
   if (loss.lte(0) || gain.lte(0) || budget.lte(0)) return '净收益或可用风险不足'
-  const qty = floor(D.min(p.qty ?? Infinity, p.maximum ?? Infinity, budget.div(loss), available.div(unit)), p.step)
+  const qty = floor(
+    D.min(p.qty ?? Infinity, p.maximum ?? Infinity, budget.div(loss), available.div(unit)),
+    p.step,
+  )
   if (qty.lte(0) || qty.lt(p.minQty ?? 0) || qty.mul(p.min).lt(p.minimum)) return '低于最小交易量或名义额'
   p.budget = String(budget)
   p.qty = qty.toString()
@@ -165,7 +174,12 @@ export function review(s, b, at) {
   if (b.decision !== 'approve') throw Error('审核参数错误')
   const m = s.markets[p.symbol]
   if (m.error || !m.quoteAt || at - m.quoteAt > 10000) throw Error('无新鲜报价')
-  if (m.quoteAt <= p.after || D(m.price).lt(p.min) || D(m.price).mul(D(1).plus(p.slip)).gt(p.max))
+  if (
+    D(m.price).lte(p.stop) ||
+    m.quoteAt <= p.after ||
+    D(m.price).lt(p.min) ||
+    D(m.price).mul(D(1).plus(p.slip)).gt(p.max)
+  )
     throw Error('请等待计划生成后的区间内报价')
   const reason = size(s, p, at)
   if (reason) throw Error(reason)
@@ -177,7 +191,7 @@ export function review(s, b, at) {
 
 export function closeBar(s, symbol, bar, at, allow = true) {
   const m = (s.markets[symbol] ??= { bars: [], n: 0 })
-  const end = bar.t + hour
+  const end = bar.t + durations[m.spec?.interval ?? '1h']
   if (end <= m.end) return
   if (m.end && m.end !== bar.t) throw Error('缺口 ' + m.end + ' → ' + bar.t)
   const raw = { ...s.config, ...m.spec }
@@ -194,6 +208,11 @@ export function closeBar(s, symbol, bar, at, allow = true) {
     m.base[m.fast > m.slow ? 'long' : m.fast < m.slow ? 'short' : 'neutral']++
   }
   m.direction = m.fast > m.slow ? '多' : m.fast < m.slow ? '空' : '中性'
+  if (config.multi && m.higher) {
+    m.context = trendContext(m.higher.days, m.higher.four, end)
+    for (const plan of s.plans)
+      if (plan.symbol === symbol && open(plan) && end > plan.entryAt) trail(plan, m.context.support, +bar.c)
+  }
   const hit = evaluate(m, config, previous)
   if (!allow || !hit || s.paused || at >= end + 900000) return
   if (s.signals.some((x) => x.symbol === symbol && x.end === end)) return
@@ -217,6 +236,10 @@ export function closeBar(s, symbol, bar, at, allow = true) {
   })
 
   const price = D(bar.c)
+  const stop =
+    config.multi || config.strategy === 'breakout'
+      ? D(m.support)
+      : price.mul(D(1).minus(D(config.stopPct).div(100)))
   const down = (k) => floor(price.mul(k), config.tick).toString()
   for (const account of s.mode === '实时' ? ['B'] : Object.keys(s.accounts)) {
     const p = {
@@ -229,8 +252,8 @@ export function closeBar(s, symbol, bar, at, allow = true) {
       until: end + 900000,
       min: price.mul('.999').toNearest(config.tick, D.ROUND_CEIL).toString(),
       max: down('1.001'),
-      stop: down(D(1).minus(D(config.stopPct).div(100))),
-      target: down(D(1).plus(D(config.stopPct).mul(config.reward).div(100))),
+      stop: floor(stop, config.tick).toString(),
+      target: floor(price.plus(price.minus(stop).mul(config.reward)), config.tick).toString(),
       strategyName: names[config.strategy],
       evidence: m.condition,
       revision: 0,
@@ -316,7 +339,7 @@ export function quote(s, symbol, price, at, range = null) {
     }
     if (at <= p.after) continue
     const entry = D(price).mul(D(1).plus(p.slip)).toNearest(p.tick, D.ROUND_CEIL)
-    if (D(price).lt(p.min) || entry.gt(p.max)) {
+    if (D(price).lte(p.stop) || D(price).lt(p.min) || entry.gt(p.max)) {
       transition(s, p, '失效', at, '价格越界 ' + price)
       continue
     }
@@ -366,7 +389,12 @@ export function demo() {
   const end = Date.UTC(2026, 0, 5, 2)
   for (let i = 31; i > 0; i--) {
     const c = i === 1 ? '100' : '99'
-    closeBar(s, 'BTCUSDT', { t: end - i * hour, o: '99', h: c, l: '99', c, v: '1' }, end - (i - 1) * hour + 3000)
+    closeBar(
+      s,
+      'BTCUSDT',
+      { t: end - i * hour, o: '99', h: c, l: '99', c, v: '1' },
+      end - (i - 1) * hour + 3000,
+    )
   }
   for (const [ms, price] of [
     [5000, 100],

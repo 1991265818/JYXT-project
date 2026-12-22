@@ -1,3 +1,4 @@
+import { scanReader, asset, bindingKey, checkDuplicate, durations } from '../decision-v2/bindings.js'
 import { reviewCsv } from './export.js'
 import { parameters } from './strategies.js'
 import { DatabaseSync } from 'node:sqlite'
@@ -22,14 +23,14 @@ import {
 } from './engine.js'
 
 export function spotReader(env, transport, direct) {
-  return async (symbol, kind, startTime) => {
+  return async (symbol, kind, startTime, interval = '1h') => {
     if (!symbols.includes(symbol)) throw Error('仅限 BTCUSDT / ETHUSDT 现货')
     const c = sourceConfig(env, 'spot')
     const path = { spec: '/exchangeInfo', quote: '/trades', bars: '/klines' }[kind]
     const url = new URL(c.rest + c.prefix + path)
     url.searchParams.set('symbol', symbol)
     if (kind === 'bars') {
-      url.searchParams.set('interval', '1h')
+      url.searchParams.set('interval', interval)
       url.searchParams.set('limit', startTime ? '1000' : '100')
       if (startTime) url.searchParams.set('startTime', String(startTime))
     }
@@ -46,7 +47,9 @@ export function spotReader(env, transport, direct) {
     const data = await r.json()
     if (kind === 'bars') return { source: c.rest, rows: data }
     if (kind === 'quote') return { source: c.rest, price: data[0]?.price, time: data[0]?.time }
-    const item = data.symbols?.find((x) => x.symbol === symbol && x.status === 'TRADING' && x.isSpotTradingAllowed)
+    const item = data.symbols?.find(
+      (x) => x.symbol === symbol && x.status === 'TRADING' && x.isSpotTradingAllowed,
+    )
     const filter = (name) => item?.filters.find((f) => f.filterType === name)
     const spec = {
       minQty: filter('LOT_SIZE')?.minQty,
@@ -74,7 +77,8 @@ function report(s) {
 }
 function costs(b) {
   const { fee = '0.001', slip = '0.0003' } = b
-  if (![fee, slip].every((x) => /^0(\.\d{1,8})?$/.test(String(x)) && +x <= 0.01)) throw Error('成本范围 0～1%')
+  if (![fee, slip].every((x) => /^0(\.\d{1,8})?$/.test(String(x)) && +x <= 0.01))
+    throw Error('成本范围 0～1%')
   const cutoff = b.cutoff ?? null,
     exitHour = b.exitHour ?? null
   if (cutoff !== null || exitHour !== null) {
@@ -188,6 +192,19 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
   })
   let stopped = false,
     busy = false
+  async function higher(k, source, at) {
+    const [days, four] = await Promise.all(
+      ['1d', '4h'].map(async (interval) => {
+        const data = await read(asset(k), 'bars', undefined, interval)
+        const ms = durations[interval],
+          bars = validate(data.rows, at, ms)
+        if (data.source !== source || bars.at(-1).t + ms !== Math.floor(at / ms) * ms)
+          throw Error(interval + ' 收盘数据不完整')
+        return bars
+      }),
+    )
+    return { days, four }
+  }
   const held = (s, k) => s.plans.some((p) => p.symbol === k && p.status === '持仓')
   function lease() {
     return db
@@ -201,35 +218,49 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
   async function scan() {
     if (stopped || busy) return false
     const initial = get('live')
-    const keys = symbols.filter((k) => initial.markets[k]?.enabled || held(initial, k))
+    const keys = Object.keys(initial.markets).filter((k) => initial.markets[k]?.enabled || held(initial, k))
     if (!keys.length || !lease()) return false
     busy = true
     try {
+      const shared = scanReader(read)
       const packets = await Promise.all(
         keys.map(async (k) => {
           const m = initial.markets[k],
-            packet = { k }
+            interval = m.spec.interval ?? '1h',
+            period = durations[interval],
+            packet = { k, period }
           const needsQuote = initial.plans.some(
             (p) => p.symbol === k && ['持仓', '待审', '已预留'].includes(p.status),
           )
-          if (now() < m.retryAt || (!needsQuote && m.end >= Math.floor((now() - 3000) / hour) * hour))
+          if (
+            now() < m.retryAt ||
+            (!needsQuote &&
+              now() - m.quoteAt < 15000 &&
+              m.end >= Math.floor((now() - 3000) / period) * period)
+          )
             return { ...packet, idle: true }
-          if (m.enabled && m.end < Math.floor(now() / hour) * hour) {
+          if (m.enabled && m.end < Math.floor(now() / period) * period) {
             try {
-              const [data, spec] = await Promise.all([read(k, 'bars', m.end), read(k, 'spec')])
+              const [data, spec] = await Promise.all([
+                shared(asset(k), 'bars', m.end, interval),
+                shared(asset(k), 'spec'),
+              ])
               if (data.source !== m.source) throw Error('来源变化，请重新绑定')
-              const rows = m.bars.slice(-30).map((b) => [b.t, b.o, b.h, b.l, b.c, b.v, b.t + hour - 1])
-              packet.bars = validate([...rows, ...data.rows], now()).slice(30)
+              const rows = m.bars.slice(-30).map((b) => [b.t, b.o, b.h, b.l, b.c, b.v, b.t + period - 1])
+              packet.bars = validate([...rows, ...data.rows], now(), period).slice(30)
+              if (m.spec.multi) packet.higher = await higher(k, m.source, now())
               packet.spec = spec
               if (!packet.bars.length) throw Error('缺少最新闭线 ' + m.end)
             } catch (e) {
+              packet.bars = undefined
               packet.error = e.message
               packet.retry = Math.max(packet.retry || 0, e.retry || 0)
             }
           }
           try {
-            packet.q = await read(k, 'quote')
+            packet.q = await shared(asset(k), 'quote')
           } catch (e) {
+            packet.bars = undefined
             packet.error = e.message
             packet.retry = Math.max(packet.retry || 0, e.retry || 0)
           }
@@ -238,7 +269,9 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
       )
       if (stopped) return false
       return tx(() => {
-        if (!db.prepare("SELECT 1 FROM task_leases WHERE task='scan' AND owner=? AND until>?").get(owner, now()))
+        if (
+          !db.prepare("SELECT 1 FROM task_leases WHERE task='scan' AND owner=? AND until>?").get(owner, now())
+        )
           return false
         const s = get('live'),
           at = now(),
@@ -248,7 +281,7 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
           const { k, q } = packet,
             m = s.markets[k]
           if (!m || m.bound !== initial.markets[k].bound) continue
-          if (m.enabled && !list.includes(k)) {
+          if (m.enabled && !list.includes(asset(k))) {
             m.enabled = false
             s.bindings.push({ symbol: k, at, disabled: true })
             cancel(s, at, '移除自选', k)
@@ -268,7 +301,8 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
           m.error = packet.error || ''
           if (m.error) {
             m.failures = (m.failures || 0) + 1
-            m.retryAt = at + Math.max(packet.retry || 0, [2000, 5000, 10000, 20000][Math.min(3, m.failures - 1)])
+            m.retryAt =
+              at + Math.max(packet.retry || 0, [2000, 5000, 10000, 20000][Math.min(3, m.failures - 1)])
             cancel(s, at, m.error, k)
           } else {
             m.failures = 0
@@ -277,16 +311,20 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
         }
         const unsafe = Object.entries(s.markets).some(([k, m]) => held(s, k) && (m.error || m.uncertain))
         if (unsafe) cancel(s, at, '持仓行情中断，暂停新增')
-        for (const { k, q, bars, spec } of packets) {
+        for (const { k, q, bars, spec, period, higher } of packets) {
           const m = s.markets[k]
           if (!m || m.bound !== initial.markets[k].bound) continue
           if (q && q.time > m.bound) quote(s, k, q.price, q.time)
           if (m.enabled && bars) {
+            if (higher) m.higher = higher
             m.spec = { ...m.spec, ...spec }
             for (const bar of bars) {
               const allow =
-                !m.error && !unsafe && bar.t >= m.bound - hour && at - Math.max(s.heartbeat || 0, m.bound) < 15000
-              if (!allow || at >= bar.t + hour + 900000) m.missed = bar.t + hour
+                !m.error &&
+                !unsafe &&
+                bar.t >= m.bound - period &&
+                at - Math.max(s.heartbeat || 0, m.bound) < 15000
+              if (!allow || at >= bar.t + period + 900000) m.missed = bar.t + period
               closeBar(s, k, bar, at, allow)
             }
           }
@@ -340,7 +378,10 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
     return s
   }
   async function action(path, b) {
-    const { requestId, symbol: k } = b
+    const { requestId } = b
+    const config = parameters(b),
+      period = durations[config.interval ?? '1h']
+    const k = path === 'bindings' ? bindingKey(b, symbols, config) : b.symbol
     if (typeof requestId !== 'string' || !requestId || requestId.length > 100) throw Error('缺少请求号')
     if (
       ['cash', 'equity', 'price', 'qty', 'quantity', 'fill', 'now', 'execute', 'permission'].some((key) =>
@@ -348,7 +389,7 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
       )
     )
       throw Error('不能指定资金、时间或成交')
-    parameters(b)
+    if (path === 'replays' && (config.multi || period !== hour)) throw Error('现货历史回放仅支持单周期小时线')
     if (path === 'replays' && b.mode === 'preview') {
       if (!symbols.includes(k)) throw Error('标的无效')
       const bars = csvBars(b.csv, k, now())
@@ -368,12 +409,17 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
     }
     const prior = cached()
     if (prior) return prior
-    let data, spec, q, run, scanned
+    let data, spec, q, run, scanned, context
     if (path === 'bindings') {
-      if (!symbols.includes(k) || typeof b.enabled !== 'boolean') throw Error('绑定参数错误')
+      if (!symbols.includes(asset(k)) || typeof b.enabled !== 'boolean') throw Error('绑定参数错误')
       if (b.enabled) {
-        if (!watch().includes(k)) throw Error('请先添加现货自选')
-        ;[data, spec, q] = await Promise.all([read(k, 'bars'), read(k, 'spec'), read(k, 'quote')])
+        if (!watch().includes(asset(k))) throw Error('请先添加现货自选')
+        ;[data, spec, q] = await Promise.all([
+          read(asset(k), 'bars', undefined, config.interval ?? '1h'),
+          read(asset(k), 'spec'),
+          read(asset(k), 'quote'),
+        ])
+        if (config.multi) context = await higher(k, data.source, now())
       }
     }
     if (path === 'replays') run = await history(b)
@@ -387,11 +433,12 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
       expire(s, at)
       if (path === 'bindings') {
         if (b.enabled) {
-          if (!watch().includes(k) || s.markets[k]?.enabled || held(s, k))
+          if (!watch().includes(asset(k)) || s.markets[k]?.enabled || held(s, k))
             throw Error('自选已移除、已启用或仍持仓')
           fresh(q, at)
-          const bars = validate(data.rows, at)
-          if (bars.at(-1).t + hour !== Math.floor(at / hour) * hour || data.source !== q.source)
+          checkDuplicate(s.markets, k, config)
+          const bars = validate(data.rows, at, period)
+          if (bars.at(-1).t + period !== Math.floor(at / period) * period || data.source !== q.source)
             throw Error('最新闭线缺失或来源变化')
           const parameters = costs(b)
           const version = db
@@ -402,6 +449,7 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
             n: 0,
             enabled: true,
             bound: at,
+            higher: context,
             source: data.source,
             spec: { ...spec, ...parameters, version },
           })
@@ -429,7 +477,7 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
         Object.assign(s, createRun(), { created: at, batch: randomUUID(), heartbeat: null, saved: 0 })
       } else if (path === 'review') {
         const p = s.plans.find((x) => x.id === b.planId)
-        if (b.decision === 'approve' && (!p || !watch().includes(p.symbol))) throw Error('自选已移除')
+        if (b.decision === 'approve' && (!p || !watch().includes(asset(p.symbol)))) throw Error('自选已移除')
         review(s, b, at)
       } else if (path === 'pause') {
         if (typeof b.paused !== 'boolean') throw Error('暂停参数错误')
@@ -465,7 +513,11 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
               .all()
               .map((v) => ({ ...JSON.parse(v.body), version: v.version, at: v.at }))
           }
-          if (new URL(request.url).searchParams.has('quotes') && s.batch && ['实时', '已归档'].includes(s.mode)) {
+          if (
+            new URL(request.url).searchParams.has('quotes') &&
+            s.batch &&
+            ['实时', '已归档'].includes(s.mode)
+          ) {
             s.quotes = db
               .prepare('SELECT symbol,at,price FROM quotes WHERE batch=? ORDER BY at DESC LIMIT 1000')
               .all(s.batch)
@@ -521,7 +573,10 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
           }
         }),
       )
-      return Response.json({ heartbeat: snapshot.heartbeat, checks }, { headers: { 'Cache-Control': 'no-store' } })
+      return Response.json(
+        { heartbeat: snapshot.heartbeat, checks },
+        { headers: { 'Cache-Control': 'no-store' } },
+      )
     },
   ])
   return {

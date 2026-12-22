@@ -1,3 +1,4 @@
+import { scanReader, asset, bindingKey, checkDuplicate } from '../decision-v2/bindings.js'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -85,7 +86,9 @@ export function createContract({
     if (!db.prepare('SELECT 1 FROM lease WHERE owner=? AND epoch=? AND until>?').get(owner, epoch, wall()))
       throw Error('扫描租约已失效')
   }
-  const check = db.prepare('SELECT body FROM bars WHERE source=? AND market=? AND symbol=? AND period=? AND t=?')
+  const check = db.prepare(
+    'SELECT body FROM bars WHERE source=? AND market=? AND symbol=? AND period=? AND t=?',
+  )
   const put = db.prepare('INSERT OR IGNORE INTO bars VALUES(?,?,?,?,?,?)')
   function cache(k, pack) {
     for (const [period, list] of Object.entries(pack))
@@ -141,7 +144,7 @@ export function createContract({
   }
   async function scan() {
     const initial = get(),
-      keys = allowed.filter(
+      keys = Object.keys(initial.markets).filter(
         (k) => initial.markets[k]?.enabled || initial.plans.some((p) => p.symbol === k && active(p)),
       )
     if (!keys.length) return false
@@ -157,11 +160,12 @@ export function createContract({
         )
     }, 8000)
     try {
+      const shared = scanReader(read)
       for (const k of keys) {
         if (closed) return false
         const old = initial.markets[k]
         try {
-          const followed = watch().includes(k)
+          const followed = watch().includes(asset(k))
           if (!followed && old.enabled)
             tx(() => {
               verify(epoch)
@@ -187,14 +191,14 @@ export function createContract({
           let barError
           if (due) {
             try {
-              spec = await read('spec', k)
-              pack = await load(read, k, old, old.end, end)
+              spec = await shared('spec', asset(k))
+              pack = await load(shared, asset(k), old, old.end, end)
             } catch (e) {
               if (!initial.plans.some((p) => p.symbol === k && p.state === 'OPEN')) throw e
               barError = e
             }
           }
-          if (fetchQuote || due) q = await read('quote', k)
+          if (fetchQuote || due) q = await read('quote', asset(k))
           if (closed) return false
           const time = await clock()
           if (q) fresh(q, time)
@@ -204,7 +208,7 @@ export function createContract({
               m = s.markets[k]
             if (!m || m.bound !== old.bound || m.end !== old.end) return
             expire(s, time)
-            if (m.enabled && !watch().includes(k)) {
+            if (m.enabled && !watch().includes(asset(k))) {
               m.enabled = false
               expire(s, time, 'UNFOLLOWED', k)
             }
@@ -213,7 +217,7 @@ export function createContract({
               for (const p of s.plans) if (p.symbol === k && p.state === 'OPEN') p.uncertain = true
             }
             if (pack && m.enabled && s.scanning) {
-              cache(k, pack)
+              cache(asset(k), pack)
               if (JSON.stringify(m.spec) !== JSON.stringify(spec)) expire(s, time, 'SPEC_CHANGED', k)
               m.spec = spec
               const missed =
@@ -290,7 +294,7 @@ export function createContract({
   async function action(path, b) {
     const id = b.requestId,
       body = JSON.stringify([path, b]),
-      k = b.symbol
+      k = path === 'bind' ? bindingKey(b, allowed, options(b)) : b.symbol
     if (typeof id !== 'string' || !id || id.length > 100) throw Error('无效请求编号')
     function cached() {
       const r = db.prepare('SELECT * FROM requests WHERE id=?').get(id)
@@ -302,15 +306,15 @@ export function createContract({
     let binding, history, pack, q, spec
     if (path === 'scan') await tick()
     if (path === 'bind' || path === 'replay') {
-      if (!allowed.includes(k)) throw Error('标的不在白名单')
+      if (!allowed.includes(asset(k))) throw Error('标的不在白名单')
       if (path === 'replay' || b.enabled === true) {
         const config = options(b)
-        if (path === 'bind' && !watch().includes(k)) throw Error('请先加入对应市场自选')
+        if (path === 'bind' && !watch().includes(asset(k))) throw Error('请先加入对应市场自选')
         const previous = path === 'replay' && b.sample ? get(b.sample) : null
         if (b.sample && (!previous || previous.mode !== '历史' || !previous.markets[k]))
           throw Error('样本与标的不匹配')
         const at = previous ? wall() : await clock(true)
-        spec = previous?.markets[k].spec ?? (await read('spec', k))
+        spec = previous?.markets[k].spec ?? (await read('spec', asset(k)))
         const end = previous?.end ?? boundary(at - config.delay * 1000, step)
         const days = path === 'bind' ? 0 : b.days
         if (!previous && (![0, 7, 30, 60].includes(days) || (path === 'replay' && !days)))
@@ -328,9 +332,9 @@ export function createContract({
             return [bar.t, bar.o, bar.h, bar.l, bar.c, bar.v, bar.t + periods[period] - 1]
           })
         }
-        pack = await load(previous ? local : read, k, binding, from, end)
+        pack = await load(previous ? local : read, asset(k), binding, from, end)
         if (path === 'bind') {
-          q = await read('quote', k)
+          q = await read('quote', asset(k))
           fresh(q, await clock(true))
           binding.price = q.price
           binding.quoteAt = q.time
@@ -351,8 +355,8 @@ export function createContract({
       if (!plan || !(b.decision === 'recheck' ? recheckable(plan) : plan.state === 'PENDING'))
         throw Error(plan?.reason || '计划不存在')
       await clock(true)
-      spec = await read('spec', plan.symbol)
-      q = await read('quote', plan.symbol)
+      spec = await read('spec', asset(plan.symbol))
+      q = await read('quote', asset(plan.symbol))
       fresh(q, now())
     }
     const result = tx(() => {
@@ -362,11 +366,12 @@ export function createContract({
         at = now(),
         m = s.markets[k]
       let error
-      if (pack && !history?.sample) cache(k, pack)
+      if (pack && !history?.sample) cache(asset(k), pack)
       if (path === 'bind') {
         if (binding) {
+          checkDuplicate(s.markets, k, binding.config)
           if (
-            !watch().includes(k) ||
+            !watch().includes(asset(k)) ||
             (m?.enabled && !b.replace) ||
             s.plans.some((p) => p.symbol === k && p.state === 'OPEN')
           )
@@ -379,26 +384,34 @@ export function createContract({
           expire(s, at, 'DISABLED', k)
         }
       } else if (path === 'pause') {
-        if (!['paused', 'scanning'].includes(b.scope) || typeof b.value !== 'boolean') throw Error('开关参数错误')
+        if (!['paused', 'scanning'].includes(b.scope) || typeof b.value !== 'boolean')
+          throw Error('开关参数错误')
         s[b.scope] = b.value
         if (!s.scanning || s.paused) expire(s, at, 'PAUSED')
         if (b.scope === 'scanning' && s.scanning)
           for (const market of Object.values(s.markets)) market.resumeAfter = at
       } else if (path === 'review' || path === 'exit') {
         const p = s.plans.find((p) => p.id === b.planId)
-        if (!p || p.revision !== b.revision) throw Error(p?.state === 'EXPIRED' ? p.reason : 'VERSION_CONFLICT')
+        if (!p || p.revision !== b.revision)
+          throw Error(p?.state === 'EXPIRED' ? p.reason : 'VERSION_CONFLICT')
         const market = s.markets[p.symbol]
         if (path === 'exit') {
           if (p.state !== 'OPEN') throw Error('持仓已关闭')
           p.exitRequested = at
         } else {
-          if (!(b.decision === 'recheck' ? recheckable(p) : p.state === 'PENDING')) throw Error('VERSION_CONFLICT')
+          if (!(b.decision === 'recheck' ? recheckable(p) : p.state === 'PENDING'))
+            throw Error('VERSION_CONFLICT')
           p.note = String(b.note ?? '').slice(0, 300)
           if (b.decision === 'reject') reject(s, p, at)
           else if (['approve', 'recheck'].includes(b.decision)) {
-            if (!watch().includes(p.symbol) || !market.enabled || JSON.stringify(spec) !== JSON.stringify(p.spec))
+            if (
+              !watch().includes(asset(p.symbol)) ||
+              !market.enabled ||
+              JSON.stringify(spec) !== JSON.stringify(p.spec)
+            )
               expire(s, at, 'BINDING_CHANGED', p.symbol)
-            else if (market.end < boundary(at, step) || market.error || !s.scanning) throw Error('等待新闭线核对')
+            else if (market.end < boundary(at, step) || market.error || !s.scanning)
+              throw Error('等待新闭线核对')
             else {
               expire(s, at)
               quote(s, p.symbol, q.price, q.time)

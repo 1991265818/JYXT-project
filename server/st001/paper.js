@@ -1,3 +1,4 @@
+import { asset, trail } from '../decision-v2/bindings.js'
 import { parameters } from '../decision-v2/strategies.js'
 import Decimal from 'decimal.js'
 import { step, evaluate } from './signal.js'
@@ -83,7 +84,8 @@ export function budget(v, spec, config, equity, available = Infinity) {
     fee = unit(entry, config, spec)
   const loss = movement(entry, stop, d, spec).neg().plus(fee),
     gain = movement(entry, target, d, spec).minus(fee)
-  if (min.gt(max) || entry.minus(stop).mul(d).lte(0) || stop.lte(0) || target.lte(0)) throw Error('INVALID_RANGE')
+  if (min.gt(max) || entry.minus(stop).mul(d).lte(0) || stop.lte(0) || target.lte(0))
+    throw Error('INVALID_RANGE')
   const riskBudget = D.min(D(equity).mul('.005'), available)
   const qty = D.max(0, D.min(riskBudget.div(loss), spec.maximum))
     .div(spec.step)
@@ -156,11 +158,17 @@ function set(s, p, state, at, reason) {
 }
 function policy(s, p, at) {
   if (s.paused || !s.scanning) return 'PAUSED'
-  if (p.config.eventStart != null && at >= p.config.eventStart && at < p.config.eventEnd) return 'EVENT_WINDOW'
+  if (p.config.eventStart != null && at >= p.config.eventStart && at < p.config.eventEnd)
+    return 'EVENT_WINDOW'
   if (s.lock || s.count >= 3 || at < s.cool) return 'ACCOUNT_LIMIT'
   if ((Math.floor(at / 3600000) + 8) % 24 >= p.config.cutoff) return 'OUTSIDE_SESSION'
   if (
-    s.plans.some((x) => x !== p && x.symbol === p.symbol && (['PENDING', 'APPROVED'].includes(x.state) || open(x)))
+    s.plans.some(
+      (x) =>
+        x !== p &&
+        asset(x.symbol) === asset(p.symbol) &&
+        (['PENDING', 'APPROVED'].includes(x.state) || open(x)),
+    )
   )
     return 'DUPLICATE_POSITION'
   if (s.plans.some((x) => open(x) && (x.uncertain || s.markets[x.symbol].error))) return 'POSITION_UNCERTAIN'
@@ -218,8 +226,12 @@ export function onClose(s, k, t, now, missed) {
   checkpoint(s, t)
   expire(s, t)
   const v = evaluate(m, t)
+  if (m.config.multi)
+    for (const plan of s.plans) {
+      if (plan.symbol === k && open(plan)) trail(plan, m.entryState?.support, m.frames['5m'].rows.at(-1).c)
+    }
   for (const p of s.plans.filter((p) => p.symbol === k && waiting(p))) {
-    const b = v.bar
+    const b = m.frames['5m'].rows.at(-1)
     if (
       ((!p.config.strategy || p.config.strategy === 'ST-001') &&
         (v.d !== p.d || v.env === -p.d || !v.structure)) ||
@@ -239,7 +251,8 @@ function close(s, p, price, at, reason) {
   s.cash = String(D(s.cash).plus(p.pnl))
   p.balance = s.cash
   s.losses = D(p.pnl).lt(0) ? s.losses + 1 : 0
-  if (s.losses >= 2 || D(price).minus(p.stop).mul(p.d).lte(0)) s.cool = at + (s.losses >= 2 ? 3600000 : 900000)
+  if (s.losses >= 2 || D(price).minus(p.stop).mul(p.d).lte(0))
+    s.cool = at + (s.losses >= 2 ? 3600000 : 900000)
   set(s, p, 'CLOSED', at, reason)
   checkpoint(s, at)
 }

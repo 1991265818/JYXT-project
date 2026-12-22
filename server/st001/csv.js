@@ -21,7 +21,10 @@ export function exportRun(s, market = 'usdm') {
       最大回撤比例: s.drawdown,
       策略: config.strategy ?? 'ST-001',
       市场: market,
-      标的: p.symbol,
+      周期: config.multi
+        ? '1d/4h/1h'
+        : (config.interval ?? (config.strategy && config.strategy !== 'ST-001' ? '1h' : '5m')),
+      标的: p.symbol.split(':')[0],
       来源: p.source ?? m.source,
       方向: v.d === 1 ? '多' : v.d === -1 ? '空' : '',
       编号: p.id,
@@ -54,6 +57,7 @@ export function exportRun(s, market = 'usdm') {
       各周期水位: JSON.stringify(v.times),
       下限: p.min,
       上限: p.max,
+      初始止损: p.initialStop ?? p.stop,
       止损: p.stop,
       目标: p.target,
       数量: p.qty,

@@ -1,3 +1,4 @@
+import { durations } from './bindings.js'
 export const names = {
   trend: '趋势跟随',
   breakout: '突破回踩',
@@ -37,7 +38,20 @@ export function parameters(body) {
     reward > 5
   )
     throw Error('止损或目标倍数超出范围')
-  return { strategy, fastPeriod, slowPeriod, signalPeriod, lookback, retest, stopPct, reward }
+  const interval = strategy === 'breakout' ? (body.interval ?? '1h') : '1h'
+  if (typeof interval !== 'string' || !Object.hasOwn(durations, interval)) throw Error('无效 K 线周期')
+  return {
+    ...(strategy === 'breakout' ? { interval } : {}),
+    ...(strategy === 'trend' && body.multi === true ? { multi: true } : {}),
+    strategy,
+    fastPeriod,
+    slowPeriod,
+    signalPeriod,
+    lookback,
+    retest,
+    stopPct,
+    reward,
+  }
 }
 
 // Called once per closed bar, including warmup. State is persisted with the market.
@@ -70,7 +84,13 @@ export function evaluate(m, config, previous) {
       hit = +bar.l <= level && c > level && c > +bar.o
       reason = '突破后回踩 ' + level + '，阳线收回突破位上方'
       waiting = '等待回踩 ' + level + ' 并收阳'
-      if (hit) delete m.level
+      if (hit) {
+        const recent = m.bars.slice(-21, -1)
+        const avg = recent.reduce((sum, x) => sum + +x.v, 0) / recent.length
+        m.support = level
+        reason += ' · 回踩量/前20根均量 ' + (avg ? (+bar.v / avg).toFixed(2) + '倍' : '未知')
+        delete m.level
+      }
     } else {
       if (m.n > lookback && c > high) m.level = { price: high, expires: m.n + retest }
       waiting = m.level ? '已突破，等待后续回踩 ' + high : '等待收盘突破前 ' + lookback + ' 根高点 ' + high
@@ -84,6 +104,12 @@ export function evaluate(m, config, previous) {
       c > m.fast
     reason = '快线在慢线上方，慢线上行，收盘重新站上快线'
     waiting = '等待上升趋势中的回调结束'
+    if (config.multi) {
+      waiting = m.context?.reason || waiting
+      m.support = m.context?.support
+      hit = hit && !!m.context && !m.context.reason && m.support < c
+      reason = '日线向上、4 小时结构抬高、1 小时收回快线'
+    }
   } else if (strategy === 'candle') {
     hit = prev && +prev.c < +prev.o && c > +bar.o && +bar.o <= +prev.c && c >= +prev.o
     reason = '阳线实体完全覆盖前一根阴线实体'

@@ -8,7 +8,9 @@ function cell(x) {
 }
 export function reviewCsv(s) {
   const rows = []
-  const records = s.plans.length ? s.plans : Object.keys(s.markets).map((symbol) => ({ symbol, status: '无计划' }))
+  const records = s.plans.length
+    ? s.plans
+    : Object.keys(s.markets).map((symbol) => ({ symbol, status: '无计划' }))
   for (const p of records) {
     const m = s.markets[p.symbol]
     const sig = s.signals.find((x) => x.symbol === p.symbol && x.end === p.end)
@@ -24,8 +26,8 @@ export function reviewCsv(s) {
       批次: s.batch || s.id,
       模式: s.mode,
       市场: 'spot',
-      标的: p.symbol,
-      周期: '1h',
+      标的: p.symbol.split(':')[0],
+      周期: config.multi ? '1d/4h/1h' : (config.interval ?? '1h'),
       数据源: sig?.source ?? m?.source ?? s.mode,
       策略: p.strategyName ?? names[config.strategy] ?? 'EMA 上穿',
       规则: config.strategy ?? 'EMA-ENTRY-01',
@@ -57,6 +59,7 @@ export function reviewCsv(s) {
       DEA: sig?.dea,
       入场下限: p.min,
       入场上限: p.max,
+      初始止损: p.initialStop ?? p.stop,
       止损: p.stop,
       目标: p.target,
       计划数量: p.qty,
@@ -89,6 +92,8 @@ export function reviewCsv(s) {
   if (!rows.length) throw Error('暂无可导出的计划或数据')
   return (
     '\uFEFF' +
-    [Object.keys(rows[0]), ...rows.map((r) => Object.values(r))].map((r) => r.map(cell).join(',')).join('\r\n')
+    [Object.keys(rows[0]), ...rows.map((r) => Object.values(r))]
+      .map((r) => r.map(cell).join(','))
+      .join('\r\n')
   )
 }

@@ -1,6 +1,6 @@
 export const strategies = [
-  ['trend', '趋势跟随', '上升趋势中，回调后重新收在快线上方'],
-  ['breakout', '突破回踩', '突破前高后，回踩并收回突破位上方'],
+  ['trend', '趋势跟随', '日线定向、4 小时确认结构、1 小时回调入场'],
+  ['breakout', '突破回踩', '突破前高，回踩收阳并收复支撑，记录量比'],
   ['candle', 'K 线看涨吞没', '阳线实体覆盖上一根阴线实体'],
   ['macd', 'MACD 金叉', 'DIF 上穿 DEA'],
   ['EMA-ENTRY-01', 'EMA 上穿', '快线从下方上穿慢线'],
@@ -8,6 +8,8 @@ export const strategies = [
 ]
 export const defaults = {
   strategy: 'trend',
+  interval: '1h',
+  multi: true,
   fastPeriod: 12,
   slowPeriod: 26,
   signalPeriod: 9,
@@ -16,3 +18,13 @@ export const defaults = {
   stopPct: 2,
   reward: 2,
 }
+
+export const ticker = (key: string) => key.split(':')[0]
+export const timeframe = (config?: Partial<typeof defaults>) =>
+  config?.strategy === 'breakout'
+    ? (config.interval ?? '1h')
+    : config?.strategy === 'trend' && config.multi
+      ? '1d / 4h / 1h'
+      : config?.strategy === 'ST-001'
+        ? '多周期'
+        : '1h'

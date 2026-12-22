@@ -31,7 +31,9 @@ function setup(d = 1) {
   opportunity(
     s,
     k,
-    structuredClone(d === 1 ? signal : { ...signal, d: -1, min: 50000, max: 50020, stop: 50500, target: 48750 }),
+    structuredClone(
+      d === 1 ? signal : { ...signal, d: -1, min: 50000, max: 50020, stop: 50500, target: 48750 },
+    ),
     t,
   )
   return s
@@ -304,7 +306,10 @@ test('租约被其他代次接管后旧任务不可提交', async () => {
     steal = true
     now += step
     await assert.rejects(app.tick(), /租约已失效/)
-    assert.equal(JSON.parse(db.prepare("select body from batches where id='live'").get().body).markets[k].end, t)
+    assert.equal(
+      JSON.parse(db.prepare("select body from batches where id='live'").get().body).markets[k].end,
+      t,
+    )
   } finally {
     await app.close()
     db.close()
@@ -377,4 +382,48 @@ test('小时 EMA 策略生成待审批计划，未批准不成交', async () => 
   assert.equal(s.plans[0].state, 'PENDING')
   quote(s, k, 101, end + 5000)
   assert.equal(s.plans[0].state, 'PENDING')
+})
+
+test('同合约不同周期独立扫描，向交易所仅请求原始合约名', async (ctx) => {
+  let now = t + 3000
+  const app = createContract({
+    file: ':memory:',
+    interval: 0,
+    wall: () => now,
+    watch: () => [k],
+    read: async (kind, key, interval, start, end, n) => {
+      if (kind === 'clock') return now
+      assert.equal(key, k)
+      if (kind === 'spec') return spec
+      if (kind === 'quote') return { time: now, price: 50000 }
+      return bars(interval, start, n)
+    },
+  })
+  ctx.after(() => app.close())
+  const bind = async (interval, enabled = true) => {
+    const response = await app.handle(
+      'bind',
+      new Request('http://localhost/bind', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          requestId: interval + enabled,
+          symbol: k,
+          strategy: 'breakout',
+          independent: true,
+          interval,
+          enabled,
+        }),
+      }),
+    )
+    assert.equal(response.status, 200, await response.text())
+  }
+  await bind('15m')
+  await bind('4h')
+  await bind('15m', false)
+  now += step
+  await app.tick()
+  const { markets } = await (await app.handle('status', new Request('http://localhost/status'))).json()
+  assert.equal(markets[k + ':breakout:15m'].enabled, false)
+  assert.equal(markets[k + ':breakout:4h'].end, t + step)
 })

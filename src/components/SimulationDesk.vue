@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, watch, onMounted, onUnmounted, ref } from 'vue'
-import { strategies, defaults } from './entryStrategies'
+import { strategies, defaults, ticker, timeframe } from './entryStrategies'
 import EntryFields from './EntryFields.vue'
 import './styles/entry-dialog.css'
 type Params = typeof defaults
@@ -9,6 +9,7 @@ const nameOf = (key?: string) => strategies.find((t) => t[0] === (key || 'EMA-EN
 type Plan = {
   reviewNote?: string
   strategyName?: string
+  interval?: string
   evidence?: string
   entry?: string
   entryAt?: number
@@ -160,10 +161,12 @@ watch(
     void refresh()
   },
 )
+const editing = ref('')
 function configure(key?: string) {
+  editing.value = key ?? ''
   message.value = ''
-  if (key) symbol.value = key
-  const saved = live.value?.markets[symbol.value]?.spec
+  if (key) symbol.value = ticker(key)
+  const saved = live.value?.markets[editing.value]?.spec
   loadVersion(saved ?? { ...defaults, version: 0, fee: '0.001', slip: '0.0003' })
   dialog.value?.showModal()
 }
@@ -177,8 +180,21 @@ function loadVersion(v: Run['versions'][number]) {
     retest = 5,
     stopPct = 2,
     reward = 2,
+    interval = '1h',
+    multi = false,
   } = v
-  params.value = { strategy, fastPeriod, slowPeriod, signalPeriod, lookback, retest, stopPct, reward }
+  params.value = {
+    strategy,
+    fastPeriod,
+    slowPeriod,
+    signalPeriod,
+    lookback,
+    retest,
+    stopPct,
+    reward,
+    interval,
+    multi,
+  }
   fee.value = v.fee
   slip.value = v.slip
   intraday.value = v.cutoff != null
@@ -224,7 +240,7 @@ onMounted(() => {
   const initial = props.initial
   emit('consumed')
   void refresh().then(() => {
-    if (initial) configure(initial)
+    if (initial) configure()
   })
   timer = window.setInterval(() => {
     now.value = Date.now()
@@ -239,7 +255,7 @@ onUnmounted(() => clearInterval(timer))
     <header class="page-heading">
       <div>
         <h1>{{ tabs[page] }}</h1>
-        <p>现货模拟 · 1h 已收盘行情 · 北京时间 · 无实盘下单权限</p>
+        <p>现货模拟 · 按策略周期收盘确认 · 北京时间 · 无实盘下单权限</p>
       </div>
     </header>
     <p v-if="error || message" role="status" class="notice warning">{{ error || message }}</p>
@@ -249,9 +265,11 @@ onUnmounted(() => clearInterval(timer))
           <div class="tools">
             <h2>{{ live?.paused ? '已暂停新增' : '现货策略 · 仅做多' }}</h2>
             <button class="btn" @click="act('scan')">立即扫描</button>
-            <button class="btn primary" @click="configure()">配置策略</button>
+            <button class="btn primary" @click="configure()">添加策略</button>
           </div>
-          <p>每小时检查已收盘 K 线。首次启用只预热，信号通过风控后进入交易计划，等待人工审批。</p>
+          <p>
+            同一标的可添加不同策略，突破回踩可按周期分别添加。首次启用只预热，信号通过风控后进入交易计划，等待人工审批。
+          </p>
           <div class="table-scroll">
             <table>
               <thead>
@@ -266,8 +284,8 @@ onUnmounted(() => clearInterval(timer))
               </thead>
               <tbody>
                 <tr v-for="[k, m] in active" :key="k">
-                  <td>{{ k }}</td>
-                  <td>{{ nameOf(m.spec?.strategy) }} · v{{ m.spec?.version }}</td>
+                  <td>{{ ticker(k) }}</td>
+                  <td>{{ nameOf(m.spec?.strategy) }} · {{ timeframe(m.spec) }} · v{{ m.spec?.version }}</td>
                   <td>
                     {{ m.price || '—' }}
                     <p>{{ time(m.quoteAt) }}</p>
@@ -280,13 +298,26 @@ onUnmounted(() => clearInterval(timer))
                   <td>{{ time(m.end) }}</td>
                   <td>
                     <button class="btn" @click="configure(k)">查看配置</button>
-                    <button class="btn" @click="act('bindings', { symbol: k, enabled: false })">停用</button>
+                    <button
+                      class="btn"
+                      @click="
+                        act('bindings', {
+                          symbol: ticker(k),
+                          independent: k.includes(':'),
+                          strategy: m.spec?.strategy,
+                          interval: m.spec?.interval,
+                          enabled: false,
+                        })
+                      "
+                    >
+                      停用
+                    </button>
                   </td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <p v-if="!active.length">暂无策略。请先关注现货交易对，再点击「配置策略」。</p>
+          <p v-if="!active.length">暂无策略。请先关注现货交易对，再点击「添加策略」。</p>
         </section>
         <dialog
           class="panel entry-dialog"
@@ -301,13 +332,13 @@ onUnmounted(() => clearInterval(timer))
             </div>
             <div class="fields">
               <label
-                >标的<select v-model="symbol" @change="configure()">
+                >标的<select v-model="symbol" :disabled="!!editing" @change="configure()">
                   <option>BTCUSDT</option>
                   <option>ETHUSDT</option></select
                 ><small>请先在现货行情中关注该交易对。</small></label
               >
             </div>
-            <fieldset :disabled="!!live?.markets[symbol]?.enabled">
+            <fieldset :disabled="!!live?.markets[editing]?.enabled">
               <EntryFields v-model="params" spot />
               <h3>持仓时段 · 北京时间</h3>
               <label><input type="checkbox" v-model="intraday" /> 日内退出（关闭时允许跨日持仓）</label>
@@ -323,29 +354,26 @@ onUnmounted(() => clearInterval(timer))
                   ></label
                 >
               </div>
-              <h3>模拟交易成本</h3>
-              <div class="fields">
-                <label
-                  >单边费率<input v-model="fee" inputmode="decimal" /><small
-                    >买入和卖出分别计费。0.001 表示每次 0.1%。</small
-                  ></label
-                >
-                <label
-                  >单边滑点<input v-model="slip" inputmode="decimal" /><small
-                    >成交价相对报价的不利偏移。0.0003 表示 0.03%。</small
-                  ></label
-                >
-              </div>
             </fieldset>
             <p>信号收盘后 15 分钟内有效，允许偏离 ±0.1%。审批通过后等待新报价。</p>
             <div class="dialog-actions">
               <span role="status">{{ message || error }}</span>
-              <span v-if="live?.markets[symbol]?.enabled">该标的已启用，如需修改请先停用。</span>
+              <span v-if="live?.markets[editing]?.enabled">该策略已启用，如需修改请先停用。</span>
               <button
                 v-else
                 class="btn primary"
                 :disabled="!live || !!error"
-                @click="act('bindings', { symbol, fee, slip, ...params, ...schedule, enabled: true })"
+                @click="
+                  act('bindings', {
+                    symbol,
+                    independent: true,
+                    fee,
+                    slip,
+                    ...params,
+                    ...schedule,
+                    enabled: true,
+                  })
+                "
               >
                 保存并启用
               </button>
@@ -357,7 +385,10 @@ onUnmounted(() => clearInterval(timer))
         <h2>待审批 {{ pending.length }} · 批准后按下一笔有效报价模拟入场</h2>
         <p v-if="!live?.plans.length">暂无计划。</p>
         <article v-for="p in live?.plans.slice().reverse()" :key="p.id">
-          <b>{{ p.symbol }} · {{ p.strategyName || 'EMA 上穿' }} · v{{ p.version || 1 }}　{{ p.status }}</b
+          <b
+            >{{ ticker(p.symbol) }} · {{ p.strategyName || 'EMA 上穿' }} {{ p.interval }} · v{{
+              p.version || 1
+            }}　{{ p.status }}</b
           >　{{ time(p.end) }}　{{ p.reason }}
           <p>{{ p.evidence }} · {{ p.reviewNote || '' }} 截止 {{ time(p.until) }}</p>
           <p>
@@ -396,7 +427,9 @@ onUnmounted(() => clearInterval(timer))
       <template v-if="page === 2">
         <section class="panel">
           <p v-for="(m, k) in live?.markets" :key="k">
-            <span v-if="m.error || m.uncertain">{{ k }} · 估值待核对 · {{ m.error || '报价中断' }}</span>
+            <span v-if="m.error || m.uncertain"
+              >{{ ticker(k) }} · 估值待核对 · {{ m.error || '报价中断' }}</span
+            >
           </p>
           <div class="tools">
             <h2>实时模拟 · 独立现金账户</h2>
@@ -407,11 +440,11 @@ onUnmounted(() => clearInterval(timer))
           </div>
           <p>审批通过后进入待成交。报价越界或超时会取消入场，已持仓可按下一次报价模拟全平。</p>
           <article v-for="p in live?.plans.filter((x) => x.status === '已预留')" :key="p.id">
-            {{ p.symbol }} · {{ p.strategyName }} · 待成交　批准于 {{ time(p.approvedAt || 0) }}　数量
-            {{ p.qty }}　有效区间 {{ p.min }}～{{ p.max }}
+            {{ ticker(p.symbol) }} · {{ p.strategyName }} {{ p.interval }} · 待成交　批准于
+            {{ time(p.approvedAt || 0) }}　数量 {{ p.qty }}　有效区间 {{ p.min }}～{{ p.max }}
           </article>
           <article v-for="p in positions" :key="p.id">
-            {{ p.symbol }} · {{ p.strategyName }}　{{ p.qty }}
+            {{ ticker(p.symbol) }} · {{ p.strategyName }} {{ p.interval }}　{{ p.qty }}
             <p>
               开仓 {{ p.entry }} · 最新估值 {{ p.mark }} · 浮盈亏
               {{ fmt(Number(p.mark) * Number(p.qty) - Number(p.basis)) }} U
@@ -465,7 +498,7 @@ onUnmounted(() => clearInterval(timer))
                   </thead>
                   <tbody>
                     <tr v-for="p in s.plans.filter((x) => x.status === '已平').reverse()" :key="p.id">
-                      <td>{{ p.symbol }} · {{ p.strategyName || 'EMA 上穿' }}</td>
+                      <td>{{ ticker(p.symbol) }} · {{ p.strategyName || 'EMA 上穿' }} {{ p.interval }}</td>
                       <td>{{ time(p.entryAt || 0) }}</td>
                       <td>{{ p.entry }}</td>
                       <td>{{ p.exitPrice }}</td>
