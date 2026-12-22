@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { strategies, defaults } from './entryStrategies'
+import EntryFields from './EntryFields.vue'
+import './styles/entry-dialog.css'
 
 type View = {
   d: number
@@ -138,28 +141,11 @@ const reasons: Record<string, string> = {
 }
 const reason = (key: string) => reasons[key] || key
 const config = ref<Config>({ cost: 10, funding: 0, fixed: 0, cutoff: 23, delay: 3 })
-const strategies = [
-  ['trend', '趋势跟随', '上升趋势中，回调后重新收在快线上方'],
-  ['breakout', '突破回踩', '突破前高后，回踩并收回突破位上方'],
-  ['candle', 'K 线看涨吞没', '阳线实体覆盖上一根阴线实体'],
-  ['macd', 'MACD 金叉', 'DIF 上穿 DEA'],
-  ['EMA-ENTRY-01', 'EMA 上穿', '快线从下方上穿慢线'],
-  ['ST-001', 'ST-001 多周期回调', '4h 过滤、1h 定向、15m 定位、5m 确认'],
-]
-const defaults = {
-  strategy: 'trend',
-  fastPeriod: 12,
-  slowPeriod: 26,
-  signalPeriod: 9,
-  lookback: 20,
-  retest: 5,
-  stopPct: 2,
-  reward: 2,
-}
 const entry = ref({ ...defaults })
 const dialog = ref<HTMLDialogElement>()
 const costDefaults = { cost: 10, funding: 0, fixed: 0, cutoff: 23, delay: 3 }
 function configure(key?: string) {
+  notice.value = ''
   if (key) symbol.value = key
   const saved = batch.value?.markets[symbol.value]?.config
   entry.value = { ...defaults }
@@ -308,10 +294,11 @@ async function act(action: string, body: object = {}) {
     <p v-if="error || notice || busy" class="notice warning" role="status">
       {{ error || notice || '正在校时、读取行情并核对数据…' }}
     </p>
-    <section v-if="batch" class="panel">
+    <section v-if="page === 1 && batch" class="panel">
       <div class="tools">
         <b
-          >{{ batch.scanning ? '扫描开启' : '扫描暂停' }} · {{ batch.paused ? '暂停新增风险' : '允许生成计划' }}</b
+          >{{ batch.scanning ? '扫描开启' : '扫描暂停' }} ·
+          {{ batch.paused ? '暂停新增风险' : '允许生成计划' }}</b
         >
         <button class="btn" @click="emit('navigate', 1)">待审批 {{ pending.length }}</button>
         <button class="btn" @click="emit('navigate', 2)">
@@ -319,7 +306,8 @@ async function act(action: string, body: object = {}) {
         </button>
       </div>
       <p>
-        服务心跳 {{ time(batch.heartbeat) }}　最近校时 {{ time(batch.synced) }}　时差 {{ batch.offset ?? '—' }} ms
+        服务心跳 {{ time(batch.heartbeat) }}　最近校时 {{ time(batch.synced) }}　时差
+        {{ batch.offset ?? '—' }} ms
       </p>
       <div v-for="(m, k) in batch.markets" :key="k">
         <p>
@@ -332,66 +320,86 @@ async function act(action: string, body: object = {}) {
       </div>
     </section>
     <fieldset :disabled="busy">
-      <dialog ref="dialog" class="panel config-dialog" @cancel.prevent="!busy && dialog?.close()">
+      <dialog
+        ref="dialog"
+        class="panel entry-dialog"
+        aria-label="配置入场策略"
+        @cancel.prevent="!busy && dialog?.close()"
+      >
         <fieldset :disabled="busy">
-          <div class="tools">
+          <div class="dialog-head">
             <h2>配置入场策略</h2>
             <button class="btn" @click="dialog?.close()">关闭</button>
           </div>
           <p v-if="notice" role="status">{{ notice }}</p>
-          <div class="choices">
-            <button
-              v-for="[id, name, description] in strategies"
-              :key="id"
-              class="btn"
-              :class="{ primary: entry.strategy === id }"
-              :aria-pressed="entry.strategy === id"
-              @click="entry.strategy = id"
+
+          <div class="fields">
+            <label
+              >标的<select v-model="symbol" @change="configure()">
+                <option v-for="k in symbols" :key="k">{{ k }}</option></select
+              ><small>请先在对应市场关注该交易对。</small></label
             >
-              <b>{{ name }}</b><small>{{ description }}</small>
-            </button>
           </div>
-          <div class="tools">
+          <EntryFields v-model="entry" />
+          <h3>扫描与开仓时段 · 北京时间</h3>
+          <div class="fields">
             <label
-              >标的<select v-model="symbol">
-                <option v-for="k in symbols" :key="k">{{ k }}</option>
-              </select></label
+              >扫描延迟（秒）<input type="number" v-model.number="config.delay" min="1" max="30" /><small
+                >每个 5 分钟收盘点后等待的秒数，用于等待数据更新。</small
+              ></label
             >
-            <template v-if="['trend', 'macd', 'EMA-ENTRY-01'].includes(entry.strategy)">
-              <label>快线周期<input type="number" v-model.number="entry.fastPeriod" min="2" max="30" /></label>
-              <label>慢线周期<input type="number" v-model.number="entry.slowPeriod" min="3" max="60" /></label>
-              <label v-if="entry.strategy === 'macd'"
-                >信号周期<input type="number" v-model.number="entry.signalPeriod" min="2" max="20"
-              /></label>
-            </template>
-            <template v-if="entry.strategy === 'breakout'">
-              <label>前高周期<input type="number" v-model.number="entry.lookback" min="3" max="60" /></label>
-              <label>回踩期限（根）<input type="number" v-model.number="entry.retest" min="1" max="12" /></label>
-            </template>
-            <template v-if="entry.strategy !== 'ST-001'">
-              <label
-                >止损 %<input type="number" v-model.number="entry.stopPct" min=".2" max="10" step=".1"
-              /></label>
-              <label>目标 R<input type="number" v-model.number="entry.reward" min="1" max="5" step=".1" /></label>
-            </template>
-            <label>扫描延迟（秒）<input type="number" v-model.number="config.delay" min="1" max="30" /></label>
             <label
-              >截止开仓（北京时间）<input type="number" v-model.number="config.cutoff" min="1" max="24"
-            /></label>
+              >截止开仓（北京时间）<input
+                type="number"
+                v-model.number="config.cutoff"
+                min="1"
+                max="24"
+              /><small>填 23 表示 23:00 起停止开仓，24 表示全天。</small></label
+            >
             <label
-              >往返手续费与滑点（基点）<input type="number" v-model.number="config.cost" min="0" max="200"
-            /></label>
+              >事件禁入开始<input type="datetime-local" v-model="eventStart" /><small
+                >可选。从此时起禁止新开仓，须同时填写结束时间。</small
+              ></label
+            >
             <label
-              >固定往返成本（每单位）<input type="number" v-model.number="config.fixed" min="0" max="10000"
-            /></label>
-            <label>事件禁入开始<input type="datetime-local" v-model="eventStart" /></label>
-            <label>事件禁入结束<input type="datetime-local" v-model="eventEnd" /></label>
-            <label
-              >预计资金费（基点）<input type="number" v-model.number="config.funding" min="0" max="200"
-            /></label>
+              >事件禁入结束<input type="datetime-local" v-model="eventEnd" /><small
+                >禁入时段结束后恢复开仓资格。</small
+              ></label
+            >
           </div>
-          <p>请先关注对应市场的标的。保存配置后开始监控，每个标的启用一个策略。</p>
-          <div class="tools">
+          <h3>模拟交易成本</h3>
+          <div class="fields">
+            <label
+              >往返手续费与滑点（基点）<input
+                type="number"
+                v-model.number="config.cost"
+                min="0"
+                max="200"
+              /><small>开平仓合计，10 基点相当于名义金额的 0.1%。</small></label
+            >
+            <label
+              >预计资金费（基点）<input
+                type="number"
+                v-model.number="config.funding"
+                min="0"
+                max="200"
+              /><small>预计持仓期间支付的资金费，1 基点为 0.01%。</small></label
+            >
+            <label
+              >固定往返成本（每单位）<input
+                type="number"
+                v-model.number="config.fixed"
+                min="0"
+                max="10000"
+              /><small
+                >填 0 按基点计费。正数替代前两项，{{
+                  market === 'coinm' ? '按每张合约计 USD' : '按每枚标的计 USDT'
+                }}。</small
+              ></label
+            >
+          </div>
+          <p>保存配置后开始监控，每个标的启用一个策略。</p>
+          <div class="dialog-actions">
             <button
               class="btn primary"
               @click="act('bind', { ...controls, symbol, enabled: true, replace: !!current?.enabled })"
@@ -435,7 +443,9 @@ async function act(action: string, body: object = {}) {
               <tr v-for="(m, k) in batch.markets" :key="k">
                 <td>{{ k }}</td>
                 <td>{{ strategyName(m.config.strategy) }}</td>
-                <td>{{ m.enabled ? (m.error ? '异常' : states[m.view.state] || m.view.state) : '已停用' }}</td>
+                <td>
+                  {{ m.enabled ? (m.error ? '异常' : states[m.view.state] || m.view.state) : '已停用' }}
+                </td>
                 <td>
                   {{ m.price }}<small>{{ time(m.quoteAt) }}</small>
                 </td>
@@ -464,10 +474,13 @@ async function act(action: string, body: object = {}) {
             {{ p.symbol }} · {{ strategyName(p.config?.strategy) }} · {{ side(p.d) }} · {{ states[p.state] }}
             <span v-if="p.evidence.score != null">· {{ p.evidence.score }} / 10</span>
           </h2>
-          <p>{{ time(p.signal) }}　{{ reason(p.reason) }}　{{ p.uncertain ? '行情中断，持仓路径待核对' : '' }}</p>
+          <p>
+            {{ time(p.signal) }}　{{ reason(p.reason) }}　{{ p.uncertain ? '行情中断，持仓路径待核对' : '' }}
+          </p>
           <p>
             入场 {{ fmt(p.min) }} ～ {{ fmt(p.max) }}　止损 {{ fmt(p.stop) }}　目标 {{ fmt(p.target) }}　数量
-            {{ fmt(p.qty) }}　预计风险 {{ fmt(p.risk) }} U　净 R {{ fmt(p.netR) }}　预计净利 {{ fmt(p.profit) }} U
+            {{ fmt(p.qty) }}　预计风险 {{ fmt(p.risk) }} U　净 R {{ fmt(p.netR) }}　预计净利
+            {{ fmt(p.profit) }} U
           </p>
           <details>
             <summary>信号依据与审核轨迹</summary>
@@ -529,27 +542,6 @@ async function act(action: string, body: object = {}) {
   </div>
 </template>
 <style scoped>
-.config-dialog {
-  width: min(980px, 94vw);
-  max-height: 88vh;
-  overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-}
-.config-dialog::backdrop {
-  background: #142a2480;
-}
-.choices {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 12px;
-}
-.choices button {
-  text-align: left;
-  display: block;
-  white-space: normal;
-  padding: 14px;
-}
 small {
   display: block;
   margin-top: 6px;

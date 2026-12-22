@@ -1,0 +1,103 @@
+dialog.entry-dialog {
+  width: min(940px, 94vw);
+  max-height: 90dvh;
+  overflow: auto;
+  box-sizing: border-box;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  color: var(--ink);
+  background: white;
+}
+.entry-dialog::backdrop {
+  background: #142a2480;
+}
+.entry-dialog .dialog-head,
+.entry-dialog .dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: white;
+  padding: 12px 0;
+}
+.entry-dialog .dialog-head {
+  border-bottom: 1px solid var(--line);
+}
+.entry-dialog .dialog-actions {
+  border-top: 1px solid var(--line);
+  position: sticky;
+  bottom: 0;
+  justify-content: flex-end;
+}
+.entry-dialog .dialog-actions span {
+  margin-right: auto;
+  font-size: 14px;
+}
+.entry-dialog h3 {
+  margin: 8px 0 0;
+  font-size: 15px;
+  color: var(--green);
+}
+.entry-dialog .fields,
+.entry-dialog .choices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.entry-dialog .choices {
+  align-items: stretch;
+}
+.entry-dialog .choices button {
+  display: block;
+  white-space: normal;
+  text-align: left;
+  padding: 14px;
+  height: auto;
+}
+.entry-dialog .choices button[aria-pressed='true'] {
+  background: #e7f4ec;
+  color: var(--green);
+  border-color: var(--green);
+  box-shadow: inset 0 0 0 1px var(--green);
+}
+.entry-dialog .fields label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.entry-dialog .fields input,
+.entry-dialog .fields select {
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  box-sizing: border-box;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+  font-weight: 400;
+}
+.entry-dialog small {
+  display: block;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.55;
+  color: var(--muted);
+  margin-top: 4px;
+}
+@media (max-width: 850px) {
+  .entry-dialog .fields,
+  .entry-dialog .choices {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 580px) {
+  .entry-dialog .fields,
+  .entry-dialog .choices {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

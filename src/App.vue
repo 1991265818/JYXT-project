@@ -29,6 +29,7 @@ import ExchangeClocks from './components/ExchangeClocks.vue'
 import MarketConsultation from './components/MarketConsultation.vue'
 import LiveNewsAlert from './components/LiveNewsAlert.vue'
 import { useLiveNews } from './live-news'
+import SimulationDesk from './components/SimulationDesk.vue'
 import ContractDesk from './components/ContractDesk.vue'
 import PublicMarket from './components/PublicMarket.vue'
 import CopyPnl from './components/CopyPnl.vue'
@@ -75,7 +76,7 @@ const expandedGroups = ref<string[]>([])
 function toggleGroup(name:string) { expandedGroups.value = expandedGroups.value.includes(name) ? expandedGroups.value.filter(x=>x!==name) : [name] }
 const decisionPages=['decision-monitor','decision-plans','decision-orders'] as const
 const strategySymbol = ref('')
-const decisionMarket = ref('usdm')
+const decisionMarket = ref('spot')
 const initialView = new URLSearchParams(location.search).get('view')
 const active = ref<Section>(initialView === 'alpha-perpetuals' || initialView === 'consultation' || initialView === 'openings'
   ? initialView : initialView === 'adjustments' ? 'openings' : 'monitor')
@@ -371,11 +372,13 @@ onUnmounted(() => {
           :initial-tab="initialView === 'openings' ? 'opening' : initialView === 'adjustments' ? 'adjustment' : undefined"
           @paper-copy="openPaperCopy" />
         <MarketConsultation v-if="active === 'consultation'" ref="consultation" :live="liveNews" :initial-symbol="newsSymbol" />
-        <div v-if="active.startsWith('decision')" role="group" aria-label="合约市场" style="display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap">
+        <div v-if="active.startsWith('decision')" role="group" aria-label="交易市场" style="display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap">
+          <button class="btn" :class="{primary:decisionMarket==='spot'}" :aria-pressed="decisionMarket==='spot'" @click="decisionMarket='spot'">现货</button>
           <button class="btn" :class="{primary:decisionMarket==='usdm'}" :aria-pressed="decisionMarket==='usdm'" @click="decisionMarket='usdm'">U 本位</button>
           <button class="btn" :class="{primary:decisionMarket==='coinm'}" :aria-pressed="decisionMarket==='coinm'" @click="decisionMarket='coinm'">币本位</button>
         </div>
-        <ContractDesk :key="decisionMarket" :market="decisionMarket" v-if="active.startsWith('decision')" :page="decisionPages.findIndex(id=>id===active)" @navigate="active=decisionPages[$event]" :initial="strategySymbol" @consumed="strategySymbol=''" />
+        <SimulationDesk v-if="active.startsWith('decision') && decisionMarket==='spot'" :page="decisionPages.findIndex(id=>id===active)" :initial="strategySymbol" @consumed="strategySymbol=''" />
+        <ContractDesk :key="decisionMarket" :market="decisionMarket" v-else-if="active.startsWith('decision')" :page="decisionPages.findIndex(id=>id===active)" @navigate="active=decisionPages[$event]" :initial="strategySymbol" @consumed="strategySymbol=''" />
         <template v-if="active === 'prices'"><PublicMarket @strategy="(symbol,market)=>{strategySymbol=symbol;decisionMarket=market; active='decision-monitor';expandedGroups=['交易决策']}" /></template>
         <AlphaPerpetuals v-if="active === 'alpha-perpetuals'" />
         <FundingArbitrage v-if="active === 'funding-arbitrage'" :key="scope" :live="liveFunding"
