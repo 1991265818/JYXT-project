@@ -29,7 +29,7 @@ import ExchangeClocks from './components/ExchangeClocks.vue'
 import MarketConsultation from './components/MarketConsultation.vue'
 import LiveNewsAlert from './components/LiveNewsAlert.vue'
 import { useLiveNews } from './live-news'
-import DecisionDesk from './components/DecisionDesk.vue'
+import DecisionDesk from './components/SimulationDesk.vue'
 import PublicMarket from './components/PublicMarket.vue'
 import CopyPnl from './components/CopyPnl.vue'
 import TradingDesk from './components/TradingDesk.vue'
@@ -71,6 +71,7 @@ const groups = [
 ].map(group => ({...group, items:nav.filter(item=>group.ids.includes(item.id))}))
 const expandedGroups = ref<string[]>([])
 function toggleGroup(name:string) { expandedGroups.value = expandedGroups.value.includes(name) ? expandedGroups.value.filter(x=>x!==name) : [name] }
+const strategySymbol = ref('')
 const initialView = new URLSearchParams(location.search).get('view')
 const active = ref<Section>(initialView === 'alpha-perpetuals' || initialView === 'consultation' || initialView === 'openings'
   ? initialView : initialView === 'adjustments' ? 'openings' : 'monitor')
@@ -366,8 +367,8 @@ onUnmounted(() => {
           :initial-tab="initialView === 'openings' ? 'opening' : initialView === 'adjustments' ? 'adjustment' : undefined"
           @paper-copy="openPaperCopy" />
         <MarketConsultation v-if="active === 'consultation'" ref="consultation" :live="liveNews" :initial-symbol="newsSymbol" />
-        <DecisionDesk v-if="active === 'decision'" />
-        <template v-if="active === 'prices'"><PublicMarket /></template>
+        <DecisionDesk v-if="active === 'decision'" :initial="strategySymbol" @consumed="strategySymbol=''" />
+        <template v-if="active === 'prices'"><PublicMarket @strategy="strategySymbol=$event; active='decision'" /></template>
         <AlphaPerpetuals v-if="active === 'alpha-perpetuals'" />
         <FundingArbitrage v-if="active === 'funding-arbitrage'" :key="scope" :live="liveFunding"
           :session="futuresAccess ? session : null" :token="futuresAccess ? token : ''" @positions="openBinanceFutures()" />

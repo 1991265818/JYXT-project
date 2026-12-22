@@ -1,3 +1,4 @@
+import { lazySimulation, spotReader } from './decision-v2/service.js'
 import { createDecision } from './decision.js'
 import { publicWatchlistHandler } from './public-watchlist.js'
 import { createPublicMarket } from './public-market.js'
@@ -145,7 +146,14 @@ export function createApiMiddleware({ env, databaseFile, openWebSocket }) {
     fetchPublic: transport.fetch, sendMail: closeMail?.sendNews })
   const marketCandles = createMarketCandles(context)
   const systemSettings = createSystemSettings({env,databaseFile,transport,localAccount,directTransport})
+  const legacyDecision = createDecision({databaseFile, publicMarket})
+  const simulation = process.env.DECISION_SIM_DISABLED === '1' ? null : lazySimulation({
+    file: databaseFile === ':memory:' ? databaseFile : join(dirname(databaseFile), 'decision-sim.sqlite'),
+    read: spotReader(env, transport, directTransport),
+    watch: () => getDatabase().publicWatchlist.list('spot'),
+  })
   const handlers = new Map([
+    ...(simulation?.handlers ?? []),
     ...['settings','diagnostics','account-check'].map(name => ['/api/system/'+name,systemSettings]),
     ['/api/monitor/exchange-clocks', request => {
       if (request.method !== 'GET') return jsonResponse({ message: '请求方法无效。' }, 405, { Allow: 'GET' })
@@ -189,7 +197,7 @@ export function createApiMiddleware({ env, databaseFile, openWebSocket }) {
     }],
     ['/api/monitor/market-prices', marketPrices],
     ['/api/monitor/public-market', publicMarket],
-    ['/api/system/decision', createDecision({databaseFile,publicMarket})],
+    ['/api/system/decision', legacyDecision],
     ['/api/monitor/public-watchlist', publicWatchlistHandler(publicMarket)],
     [alphaPerpetualsPath, alpha.handle], [alphaStreamPath, alpha.stream], [alphaReviewPath, alpha.review],
     [marketNewsPath, marketNews], [marketCandlesPath, marketCandles.handle],
@@ -259,7 +267,7 @@ export function createApiMiddleware({ env, databaseFile, openWebSocket }) {
       const listRequest = url.pathname === '/api/monitor/position-pnl'
         || url.pathname === marketWatchlistPath || url.pathname === manualPositionsPath || url.pathname === closedPositionsPath
         || url.pathname === okxPositionsPath
-      const limit = url.pathname === '/api/monitor/watchlist' ? maxWatchlistBytes : listRequest ? maxListBytes : maxBodyBytes
+      const limit = url.pathname === '/api/system/decision/v2/replays' ? 512 * 1024 : url.pathname === '/api/monitor/watchlist' ? maxWatchlistBytes : listRequest ? maxListBytes : maxBodyBytes
       if (Number(incoming.headers['content-length']) > limit) {
         incoming.resume()
         return fail(outgoing, 413, 'REQUEST_TOO_LARGE', '请求内容过长。')
@@ -305,6 +313,8 @@ export function createApiMiddleware({ env, databaseFile, openWebSocket }) {
     }
   }
   function closeStreams() {
+    simulation?.close()
+    legacyDecision.close()
     liveNews.close()
     clocks.close()
     anomalies.close()

@@ -1,0 +1,428 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { indicators } from '../decision.js'
+import { balance, cancel, closeBar, createRun, demo, hour, quote, replay, review, validate } from './engine.js'
+import { createSimulation, spotReader } from './service.js'
+
+const btc = 'BTCUSDT',
+  end = Date.UTC(2026, 0, 5, 2)
+const bar = (i, c = 99) => ({ t: end + (i - 31) * hour, o: 99, h: c, l: 99, c, v: 1 })
+const warm = Array.from({ length: 30 }, (_, i) => bar(i))
+const rows = (bars) => bars.map(({ t, o, h, l, c, v }) => [t, o, h, l, c, v, t + hour - 1])
+const cross = [...warm, bar(30, 100)]
+const free = { fee: '0', slip: '0', step: '0.01' }
+function start() {
+  const s = createRun('实时', free)
+  for (const b of cross) closeBar(s, btc, b, b.t + hour)
+  return s
+}
+test('旧 EMA 上涨、下跌及水平样本', () => {
+  for (const dir of [-1, 0, 1]) {
+    const { fast, slow } = indicators(warm.map((_, i) => [0, 0, 0, 0, 100 + i * dir]))
+    assert.equal(Math.sign(fast - slow), dir)
+  }
+})
+test('第 13.3 节：单次上穿，A 止损，B 越界，末次报价重放不重复', () => {
+  const s = demo()
+  quote(s, btc, 98, end + 300000)
+  assert.equal(s.signals.length, 1)
+  assert.deepEqual(
+    s.plans.map((p) => [p.status, p.risk, p.qty]),
+    [
+      ['已平', '4.998', '2.38'],
+      ['失效', '4.998', '2.38'],
+    ],
+  )
+  assert.deepEqual(
+    s.ledger.map((r) => r.cash),
+    ['762', '995.24'],
+  )
+  assert.equal(s.accounts.B.cash, '1000')
+  assert.match(s.plans[1].reason, /越界/)
+  assert.equal(s.signals[0].fast.toFixed(6), '99.153846')
+})
+test('忽略未收线和重复，拒绝冲突、错序、缺口和无效价格', () => {
+  const data = rows(cross)
+  assert.equal(validate(data, end - 1).length, 30)
+  assert.equal(validate([...data, data.at(-1)], end).length, 31)
+  assert.throws(() => validate([...data, ...rows([bar(30, 101)])], end), /冲突/)
+  assert.throws(
+    () =>
+      validate(
+        data.filter((_, i) => i !== 3),
+        end,
+      ),
+    /缺口/,
+  )
+  assert.throws(() => validate(rows([...warm, bar(30, 0)]), end), /OHLCV/)
+})
+test('无未来数据，同方向不重复，末根信号不回填', () => {
+  const a = replay(btc, cross, free),
+    b = replay(btc, [...cross, bar(31, 120), bar(32, 190)], free)
+  assert.deepEqual(a.signals, b.signals)
+  assert.equal(a.ledger.length, 0)
+  assert.equal(a.plans[0].status, '已预留')
+  assert.equal(b.plans[0].status, '失效')
+  assert.equal(
+    replay(
+      btc,
+      Array.from({ length: 40 }, (_, i) => bar(i, 100 + i)),
+      free,
+    ).signals.length,
+    0,
+  )
+})
+test('人工拒绝不影响自动账户，错误版本与过期均拒绝', () => {
+  const s = start(),
+    p = s.plans[1]
+  const b = { planId: p.id, revision: 1, accountId: 'B', decision: 'reject' }
+  assert.throws(() => review(s, { ...b, revision: 0 }, end + 1))
+  review(s, b, end + 2)
+  quote(s, btc, 100, end + 3)
+  assert.equal(p.status, '拒绝')
+  assert.equal(s.plans[0].status, '持仓')
+  assert.equal(+balance(s, s.accounts.B).frozen, 0)
+  assert.throws(() => review(start(), b, end + 900000))
+})
+test('审批后只使用新报价，暂停释放冻结且保留退出', () => {
+  const s = start()
+  quote(s, btc, 100, end + 1)
+  review(s, { planId: s.plans[1].id, accountId: 'B', decision: 'approve', revision: 1 }, end + 3)
+  quote(s, btc, 100, end + 2)
+  assert.equal(s.ledger.length, 1)
+  assert.equal(String(balance(s, s.accounts.B).frozen), '238.238')
+  cancel(s, end + 4, '暂停')
+  assert.equal(+balance(s, s.accounts.B).frozen, 0)
+  quote(s, btc, 104, end + 5)
+  assert.equal(s.ledger.length, 2)
+})
+test('8.4 固定量成交核算、歧义、跳空和费用', () => {
+  for (const [high, low, expected, fee] of [
+    [105, 99, '1010', '0'],
+    [103, 97, '995', '0'],
+    [105, 97, '995', '0'],
+    [103, 99, '990', '0'],
+    [105, 99, '1009.49', '0.001'],
+  ]) {
+    const s = start(),
+      p = s.plans[0]
+    // Fixed-quantity accounting fixture uses an exact 100 limit and zero entry slippage.
+    p.max = '100'
+    p.qty = '2.5'
+    if (+fee) {
+      p.fee = fee
+      p.stop = '98.20'
+    }
+    quote(s, btc, 100, end + 1, { t: end, h: high, l: low, c: 100 })
+    if (p.status === '持仓') quote(s, btc, 96, end + hour + 1)
+    assert.equal(s.accounts.A.cash, expected)
+    if (+fee) assert.equal(s.accounts.A.fees, '0.51')
+    if (high === 105 && low === 97) assert.equal(p.reason, 'AMBIGUOUS_BAR')
+  }
+})
+function fixture() {
+  let at = end - 1000,
+    price = '99',
+    list = [btc],
+    offline = false
+  const file = join(mkdtempSync(join(tmpdir(), 'decision-')), 'test.sqlite')
+  const options = {
+    file,
+    interval: 0,
+    now: () => at,
+    watch: () => list,
+    read: async (k, kind, start) => {
+      if (offline) throw Error('断网')
+      assert.equal(k, btc)
+      if (kind === 'bars') return { source: 'mock', rows: rows(start ? [cross.at(-1)] : warm) }
+      if (kind === 'spec') return { step: '0.01', tick: '0.01', minimum: '5' }
+      assert.equal(kind, 'quote')
+      return { price, time: at, source: 'mock' }
+    },
+  }
+  let app = createSimulation(options)
+  const send = async (path, body) => {
+    const url = '/api/system/decision/v2/' + path
+    const res = await new Map(app.handlers).get(url)(
+      new Request(
+        'http://localhost' + url,
+        body
+          ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
+          : {},
+      ),
+    )
+    const result = await res.json()
+    if (!res.ok) throw Error(result.message)
+    return result
+  }
+  return {
+    file,
+    send,
+    another: () => createSimulation(options),
+    close: () => app.close(),
+    bind: () => send('bindings', { requestId: 'bind', enabled: true, symbol: btc, ...free }),
+    restart() {
+      app.close()
+      app = createSimulation(options)
+    },
+    tick(ms, x) {
+      at = end + ms
+      price = String(x)
+      return app.scan()
+    },
+    unwatch() {
+      list = []
+    },
+    disconnect() {
+      offline = true
+    },
+  }
+}
+test('独立 SQLite 重启、租约和重复审批幂等', async (t) => {
+  const f = fixture()
+  t.after(f.close)
+  await f.bind()
+  await f.tick(3000, 100)
+  const other = f.another()
+  try {
+    assert.equal(await other.scan(), false)
+  } finally {
+    other.close()
+  }
+  await f.tick(5000, 100)
+  const p = (await f.send('plans'))[1]
+  const body = { requestId: 'ok', planId: p.id, accountId: 'B', revision: 1, decision: 'approve' }
+  await Promise.all([f.send('review', body), f.send('review', body)])
+  await assert.rejects(f.send('review', { ...body, decision: 'reject' }), /冲突/)
+  await f.tick(6000, 100)
+  f.restart()
+  await f.tick(6000, 100)
+  await f.tick(7000, 98)
+  f.restart()
+  await f.tick(7000, 98)
+  const s = await f.send('status')
+  assert.equal(s.signals.length, 1)
+  assert.equal(s.ledger.length, 4)
+  assert.deepEqual(
+    s.accounts.map((a) => a.cash),
+    ['995.24', '995.24'],
+  )
+  const db = new DatabaseSync(f.file, { readOnly: true })
+  assert.equal(db.prepare('select count(*) n from ledger_entries').get().n, 4)
+  db.close()
+})
+test('移除自选后不再新增，保留已有仓位退出', async (t) => {
+  const f = fixture()
+  t.after(f.close)
+  await f.bind()
+  await f.tick(3000, 100)
+  await f.tick(5000, 100)
+  f.unwatch()
+  await f.tick(7000, 98)
+  const s = await f.send('status')
+  assert.equal(s.markets[btc].enabled, false)
+  assert.equal(s.ledger.length, 2)
+  assert.equal(s.plans[1].status, '失效')
+})
+test('断网不成交，固定演示与实时隔离', async (t) => {
+  const f = fixture()
+  t.after(f.close)
+  await f.bind()
+  await f.tick(3000, 100)
+  f.disconnect()
+  await f.tick(5000, 100)
+  await f.send('replays', { requestId: 'demo', mode: 'demo' })
+  const s = await f.send('status')
+  assert.equal(s.ledger.length, 0)
+  assert.equal(s.markets[btc].error, '断网')
+  assert.equal((await f.send('reports')).length, 2)
+})
+test('行情适配器只能读取公开现货接口', async () => {
+  const calls = []
+  const transport = {
+    fetch: async (url, init) => {
+      assert.equal(init.method, undefined)
+      calls.push(url.pathname)
+      return Response.json([])
+    },
+  }
+  const read = spotReader({}, transport, transport)
+  await read(btc, 'bars')
+  await read(btc, 'quote')
+  await assert.rejects(read(btc, 'spec'))
+  assert.deepEqual(calls, ['/api/v3/klines', '/api/v3/trades', '/api/v3/exchangeInfo'])
+})
+
+test('停用、暂停后方可归档；批次资金、成本、账本相互隔离', async (t) => {
+  const f = fixture()
+  t.after(f.close)
+  await f.bind()
+  await f.tick(3000, 100)
+  await f.tick(5000, 100)
+  await f.tick(8000, 98)
+  await assert.rejects(f.send('runs', { requestId: 'bad' }))
+  await f.send('pause', { requestId: 'pause', paused: true })
+  await f.send('bindings', { requestId: 'stop', enabled: false, symbol: btc })
+  await f.send('runs', { requestId: 'archive' })
+  f.restart()
+  assert.equal((await f.send('ledger')).length, 0)
+  assert.equal((await f.send('status')).accounts[0].cash, '1000')
+  const db = new DatabaseSync(f.file, { readOnly: true })
+  const archived = JSON.parse(db.prepare("select body from runs where id!='live'").get().body)
+  assert.equal(archived.accounts.A.cash, '995.24')
+  assert.equal(archived.ledger.length, 2)
+  assert.equal(db.prepare('select count(*) n from quotes').get().n, 2)
+  db.close()
+})
+test('离线 CSV 校验、重复冲突隔离、未知标的禁用', async (t) => {
+  const f = fixture()
+  t.after(f.close)
+  await f.tick(3000, 100)
+  const csv =
+    'symbol,market,interval,open_time_utc_ms,open,high,low,close,volume\n' +
+    rows(cross)
+      .map((r) => 'BTCUSDT,spot,1h,' + r.slice(0, 6).join(','))
+      .join('\n')
+  await f.send('replays', { mode: 'csv', requestId: 'csv', csv, symbol: btc })
+  await assert.rejects(
+    f.send('replays', {
+      mode: 'csv',
+      requestId: 'csv2',
+      csv: csv + '\nBTCUSDT,spot,1h,' + (end - hour) + ',99,101,99,101,1',
+      symbol: btc,
+    }),
+    /冲突/,
+  )
+  await assert.rejects(f.send('bindings', { requestId: 'alt', enabled: true, symbol: 'SOLUSDT' }))
+  assert.equal((await f.send('reports')).length, 2)
+  assert.equal((await f.send('ledger')).length, 0)
+})
+test('账户日损触限后锁定，跨日保留冷静期，恢复后退出不受限', () => {
+  const s = start()
+  quote(s, btc, 100, end + 1)
+  const a = s.accounts.A
+  a.losses = 1
+  const midnight = Date.UTC(2026, 0, 5, 16)
+  quote(s, btc, 85, midnight - 1000)
+  assert.equal(a.cool, midnight - 1000 + hour)
+  assert.equal(a.lock, true)
+  const copy = JSON.parse(JSON.stringify(s))
+  quote(copy, btc, 101, midnight + 1)
+  assert.equal(copy.accounts.A.lock, false)
+  assert.equal(copy.accounts.A.cool, a.cool)
+  assert.equal(copy.accounts.A.count, 0)
+  assert.equal(copy.accounts.A.start, a.cash)
+})
+test('仅剩一笔的日损预算先预留后拦截，取消准确释放', () => {
+  const s = createRun('实时', free)
+  for (const k of [btc, 'ETHUSDT']) for (const b of warm) closeBar(s, k, b, b.t + hour)
+  const a = s.accounts.A
+  quote(s, btc, 99, end - 1)
+  a.cash = '985'
+  for (const k of [btc, 'ETHUSDT']) closeBar(s, k, cross.at(-1), end)
+  assert.equal(s.plans[0].status, '已预留')
+  assert.equal(s.plans[2].status, '拦截')
+  cancel(s, end + 1, '暂停')
+  assert.equal(+balance(s, a).frozen, 0)
+})
+test('旧人工库可重复打开和续录，旧扫描的净值重复行为与模拟隔离', async () => {
+  const { createDecision } = await import('../decision.js')
+  const file = join(mkdtempSync(join(tmpdir(), 'decision-legacy-')), 'orders.sqlite')
+  const latest = Math.floor(Date.now() / hour) * hour
+  const candles = Array.from({ length: 32 }, (_, i) => [
+    latest - (32 - i) * hour,
+    99,
+    140,
+    98,
+    100 + i,
+    1,
+    latest - (31 - i) * hour - 1,
+  ])
+  const open = () =>
+    createDecision({
+      databaseFile: file,
+      publicMarket: async () => Response.json({ source: 'fixture', data: candles }),
+    })
+  let handle = open()
+  const call = async (body) => {
+    const r = await handle(
+      new Request(
+        'http://localhost/api/system/decision',
+        body ? { method: 'POST', body: JSON.stringify(body) } : {},
+      ),
+    )
+    const data = await r.json()
+    assert.ok(r.ok, data.message)
+    return data
+  }
+  try {
+    await call({ action: 'rule', direction: 'long', symbol: btc, risk: 0.5, stop_pct: 2, reward: 2 })
+    for (const equity of [1000, 1000, 1100, 1200]) await call({ action: 'scan', equity })
+    const { plans } = await call()
+    assert.equal(plans.length, 3)
+    for (const { id } of plans) await call({ action: 'approve', id, confirm: true })
+    for (const { id } of plans.slice(0, 2)) await call({ action: 'execute', id, quantity: 1, entry: 100 })
+    const close = (id) => call({ action: 'close', id, exit: 104, fees: 1, funding: 0 })
+    await close(plans[0].id)
+    for (let i = 0; i < 2; i++) {
+      handle.close()
+      handle = open()
+      const data = await call()
+      assert.equal(data.summary.net, 3)
+      assert.deepEqual(
+        data.plans.map((p) => p.status),
+        ['closed', 'executed', 'approved'],
+      )
+    }
+    await close(plans[1].id)
+    assert.equal((await call()).summary.net, 6)
+  } finally {
+    handle.close()
+  }
+})
+test('60 天分页按末根开盘时间推进，客户端不能伪造资金或选择 ST-001', async (t) => {
+  const starts = []
+  const app = createSimulation({
+    file: ':memory:',
+    interval: 0,
+    now: () => end,
+    watch: () => [],
+    read: async (symbol, kind, start) => {
+      starts.push(start)
+      return {
+        source: 'fixture',
+        rows: Array.from({ length: Math.min(1000, (end - start) / hour) }, (_, i) => {
+          const at = start + i * hour
+          return [at, 99, 99, 99, 99, 1, at + hour - 1]
+        }),
+      }
+    },
+  })
+  t.after(app.close)
+  const path = '/api/system/decision/v2/replays'
+  const post = (body) =>
+    new Map(app.handlers).get(path)(
+      new Request('http://localhost' + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ symbol: btc, requestId: 'history', mode: 'history', days: 60, ...body }),
+      }),
+    )
+  assert.equal((await post({ strategy: 'ST-001' })).status, 409)
+  assert.equal((await post({ equity: 50000 })).status, 409)
+  assert.equal((await post({})).status, 200)
+  assert.deepEqual(starts, [end - 1440 * hour, end - 440 * hour])
+})
+
+test('按北京时间限制新增，在指定整点后的首个报价退出', () => {
+  const s = replay(btc, cross, { ...free, cutoff: 11, exitHour: 12 })
+  quote(s, btc, 100, end + 1)
+  assert.equal(s.plans[0].deadline, end + 2 * hour)
+  quote(s, btc, 101, end + 2 * hour + 1)
+  assert.equal(s.ledger[1].reason, '定时退出')
+  assert.equal(replay(btc, cross, { ...free, cutoff: 10, exitHour: 11 }).plans[0].status, '拦截')
+})

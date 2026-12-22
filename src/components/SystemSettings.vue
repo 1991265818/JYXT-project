@@ -25,6 +25,8 @@ async function run(fn:()=>Promise<void>){if(busy.value)return;busy.value=true;me
 onMounted(()=>{void run(async()=>apply(await call('system/settings')))})
 function save(clear=false){if(clear&&!window.confirm('清除该组配置？重启后生效。请先确认没有运行中的实盘策略。'))return;void run(async()=>{apply(await call('system/settings','PUT',{group:account.value?'account':'mail',values:Object.fromEntries(fields.value.map(f=>[f.key,values.value[f.key]||''])),clear}));message.value='配置已保存。请确认没有运行中的实盘任务，再重启服务。'})}
 function check(){void run(async()=>{const data=await call(account.value?'system/account-check':'monitor/test-mail','POST');message.value=data.message;accountRows.value=data.rows||[]})}
+const simulationCheck=ref<{heartbeat:number,checks:{symbol:string,source:string,count:number,end:number,error:string}[]}>()
+function checkSpot(){void run(async()=>{simulationCheck.value=await call('system/decision/v2/diagnostics')})}
 function diagnose(){void run(async()=>{const data=await call('system/diagnostics','POST');rows.value=data.rows;at.value=data.at;proxy.value=data.proxyConfigured})}
 function download(){const url=URL.createObjectURL(new Blob([JSON.stringify({at:at.value,proxyConfigured:proxy.value,rows:rows.value},null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='interface-diagnostics.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
 </script>
@@ -47,6 +49,12 @@ function download(){const url=URL.createObjectURL(new Blob([JSON.stringify({at:a
    <p class="muted">默认 3 秒，适用于三个市场。请求未完成时跳过重叠刷新；保存后重新进入市场行情页面即可。</p>
    <div class="settings-actions"><button class="btn primary" :disabled="busy" type="submit">保存刷新设置</button></div>
   </form>
+  <div class="diagnostics-heading"><h2>现货模拟 · 1h</h2></div>
+  <button class="btn" :disabled="busy" @click="checkSpot">只读检查最近闭线</button>
+  <template v-if="simulationCheck">
+    <p>任务心跳 {{simulationCheck.heartbeat ? new Date(simulationCheck.heartbeat).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}) : '暂无'}}</p>
+    <p v-for="r in simulationCheck.checks" :key="r.symbol">{{r.symbol}}　{{r.source}}　{{r.count||0}} 根　{{r.end ? new Date(r.end).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}) : '—'}}　{{r.error||'连续'}}</p>
+  </template>
   <div class="diagnostics-heading"><h2>接口连通性检测</h2></div>
   <p>检测公共 REST 与 WS 成交消息，不发送交易请求或密钥。</p>
   <div class="settings-actions"><button class="btn primary" :disabled="busy" @click="diagnose">{{busy?'检测中…':'一键检测'}}</button><button class="btn" :disabled="!rows.length||busy" @click="download">导出诊断报告</button></div>
