@@ -26,6 +26,7 @@ export function reviewCsv(s) {
       批次: s.batch || s.id,
       模式: s.mode,
       市场: 'spot',
+      方向: p.id ? (p.d === -1 ? '模拟空' : '多') : (config.bias ?? 'long'),
       标的: p.symbol.split(':')[0],
       周期: config.multi ? '1d/4h/1h' : (config.interval ?? '1h'),
       数据源: sig?.source ?? m?.source ?? s.mode,
@@ -73,17 +74,23 @@ export function reviewCsv(s) {
       原因: p.reason,
       买入时间: date(buy?.at),
       买入价: buy?.price,
-      成交量: buy?.qty,
+      成交量: fills[0]?.qty,
       卖出时间: date(sell?.at),
       卖出价: sell?.price,
-      持仓分钟: sell && buy ? ((sell.at - buy.at) / 60000).toFixed(2) : '',
-      开仓费: buy?.fee,
-      平仓费: sell?.fee,
+      持仓分钟: sell && buy ? ((fills[1].at - fills[0].at) / 60000).toFixed(2) : '',
+      开仓费: fills[0]?.fee,
+      平仓费: fills[1]?.fee,
       净盈亏U: p.pnl,
       实际R: p.actualR,
       持仓估值价格: p.status === '持仓' ? p.mark : '',
-      浮盈亏U: p.status === '持仓' ? new Decimal(p.mark).mul(p.qty).minus(p.basis).toString() : '',
-      成交后现金: (sell ?? buy)?.cash,
+      浮盈亏U:
+        p.status === '持仓'
+          ? new Decimal(p.d === -1 ? new Decimal(p.entry).mul(2).minus(p.mark) : p.mark)
+              .mul(p.qty)
+              .minus(p.basis)
+              .toString()
+          : '',
+      成交后现金: fills.at(-1)?.cash,
       批次账户净值: account?.equity,
       账户最大回撤比例: account?.drawdown,
       状态轨迹: events.map((e) => date(e.at) + ' ' + e.status + ' ' + e.reason).join(' | '),

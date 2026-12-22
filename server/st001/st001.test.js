@@ -427,3 +427,26 @@ test('同合约不同周期独立扫描，向交易所仅请求原始合约名',
   assert.equal(markets[k + ':breakout:15m'].enabled, false)
   assert.equal(markets[k + ':breakout:4h'].end, t + step)
 })
+
+test('双向合约 EMA 下穿生成空单，审批后下跌止盈', async () => {
+  const s = run(),
+    config = options({ strategy: 'EMA-ENTRY-01', bias: 'both', cost: 0 })
+  const end = boundary(t, periods['1h']),
+    start = end - periods['1h']
+  s.markets[k] = { frames: {}, spec, config, source: 'mock' }
+  const read = async (kind, symbol, period, from, to, n) =>
+    bars(period, from, n).map((row) =>
+      period === '1h' && row[0] === start ? [row[0], '100', '101', '98', '99', '3', row[6]] : row,
+    )
+  processBars(s, k, await load(read, k, s.markets[k], start, end), start, end, end + 3000)
+  const p = s.plans[0]
+  assert.equal(p.d, -1)
+  assert.equal(p.state, 'PENDING')
+  assert.ok(+p.stop > 99 && +p.target < 99)
+  quote(s, k, 99, end + 4000)
+  approve(s, p, end + 5000)
+  quote(s, k, 99, end + 6000)
+  quote(s, k, 90, end + 7000)
+  assert.equal(p.state, 'CLOSED')
+  assert.ok(+p.pnl > 0)
+})

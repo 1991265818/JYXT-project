@@ -4,6 +4,18 @@ defineProps<{ spot?: boolean; locked?: boolean }>()
 const entry = defineModel<typeof defaults>({ required: true })
 </script>
 <template>
+  <div class="fields">
+    <label
+      >监控方向<select v-model="entry.bias">
+        <option value="both">双向 · 做多和做空</option>
+        <option value="long">仅做多</option>
+        <option value="short">仅做空</option></select
+      ><small>双向按信号择向，同一标的不同时持有多空仓位。</small></label
+    >
+  </div>
+  <p v-if="spot && entry.bias !== 'long'">
+    模拟空头使用现货价格，按 1 倍名义金额占用资金。仅模拟价差、手续费和滑点，不借币，不计借币利息。
+  </p>
   <h3>入场条件</h3>
   <div class="choices">
     <button
@@ -25,12 +37,14 @@ const entry = defineModel<typeof defaults>({ required: true })
   <template v-else>
     <h3>信号与退出 · {{ entry.strategy === 'breakout' ? entry.interval : '1h' }} 收盘确认</h3>
     <p v-if="entry.strategy === 'trend' && entry.multi">
-      日线收于上行的 20 日均线上方，4 小时最近两组确认高低点抬高，1 小时回调后重回快线上方入场。按最近确认的 4
-      小时低点止损，按风险预算定仓，浮盈后只上移止损。
+      做多要求日线收于上行的 20 日均线上方、4 小时高低点抬高、1 小时回调后收回快线。做空要求日线收于下行的 20
+      日均线下方、4 小时高低点降低、1
+      小时反弹后跌回快线下方。多头按确认低点止损，空头按确认高点止损，浮盈后只收紧止损。
     </p>
     <p v-else-if="entry.strategy === 'trend'">旧版小时线策略。停用后重新添加可切换至多周期判断。</p>
     <p v-if="entry.strategy === 'breakout'">
-      收盘突破前高后，等待后续阳线触及并收回突破位。记录回踩量与前 20 根均量的比值，按突破位止损。
+      做多等待突破前高后回踩收阳，做空等待跌破前低后反抽收阴。以原突破或跌破位置止损，记录确认量与前 20
+      根均量之比。
     </p>
     <div class="fields">
       <template v-if="['trend', 'macd', 'EMA-ENTRY-01'].includes(entry.strategy)">
@@ -57,22 +71,22 @@ const entry = defineModel<typeof defaults>({ required: true })
             <option value="1h">1 小时</option>
             <option value="4h">4 小时</option>
             <option value="1d">日线</option></select
-          ><small>前高、突破与回踩均按所选周期计算。</small></label
+          ><small>区间、突破与回踩均按所选周期计算。</small></label
         ><label
-          >前高周期（根）<input type="number" v-model.number="entry.lookback" min="3" max="60" /><small
-            >用此前多少根 K 线的最高价作为突破位。</small
+          >区间周期（根）<input type="number" v-model.number="entry.lookback" min="3" max="60" /><small
+            >用此前多少根 K 线的最高价和最低价作为关键位。</small
           ></label
         >
         <label
-          >回踩期限（根）<input type="number" v-model.number="entry.retest" min="1" max="12" /><small
-            >突破后最多等待多少根 K 线回踩。</small
+          >回踩或反抽期限（根）<input type="number" v-model.number="entry.retest" min="1" max="12" /><small
+            >突破后最多等待多少根 K 线回踩或反抽。</small
           ></label
         >
       </template>
       <template v-if="entry.strategy !== 'ST-001'">
         <label v-if="entry.strategy !== 'breakout' && !(entry.strategy === 'trend' && entry.multi)"
           >止损 %<input type="number" v-model.number="entry.stopPct" min=".2" max="10" step=".1" /><small
-            >相对信号收盘价的跌幅，填 2 表示下跌 2%。</small
+            >填 2 表示多头下跌 2% 或空头上涨 2% 时止损。</small
           ></label
         >
         <label

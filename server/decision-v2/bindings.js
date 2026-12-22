@@ -18,13 +18,13 @@ export function checkDuplicate(markets, key, config) {
   }
 }
 // Only confirmed 4h swings, with two closed bars on each side.
-export function trendContext(days, four, end) {
+export function trendContext(days, four, end, d = 1) {
   const closed = (rows, ms) => rows.filter((b) => b.t + ms <= end)
   const daily = closed(days, durations['1d']),
     rows = closed(four, durations['4h'])
   const avg = (offset) =>
     daily.slice(-20 - offset, offset ? -offset : undefined).reduce((s, b) => s + Number(b.c), 0) / 20
-  const rising = daily.length >= 21 && +daily.at(-1).c > avg(0) && avg(0) > avg(1)
+  const rising = daily.length >= 21 && d * (daily.at(-1).c - avg(0)) > 0 && d * (avg(0) - avg(1)) > 0
   function swings(field, sign) {
     return rows
       .filter(
@@ -37,15 +37,27 @@ export function trendContext(days, four, end) {
   }
   const highs = swings('h', 1),
     lows = swings('l', -1)
-  const support = lows.at(-1)
-  const structure = highs.at(-1) > highs.at(-2) && support > lows.at(-2) && +rows.at(-1).c > support
+  const support = (d === 1 ? lows : highs).at(-1)
+  const structure =
+    d * (highs.at(-1) - highs.at(-2)) > 0 &&
+    d * (lows.at(-1) - lows.at(-2)) > 0 &&
+    d * (rows.at(-1).c - support) > 0
   return {
     support,
-    reason: !rising ? '等待日线收于上行的 20 日均线上方' : !structure ? '等待 4 小时高低点同时抬高' : '',
+    reason: !rising
+      ? d === 1
+        ? '等待日线收于上行的 20 日均线上方'
+        : '等待日线收于下行的 20 日均线下方'
+      : !structure
+        ? d === 1
+          ? '等待 4 小时高低点同时抬高'
+          : '等待 4 小时高低点同时降低'
+        : '',
   }
 }
 export function trail(plan, support, close) {
-  if (close > +plan.entry && support > +plan.stop && support < close) {
+  const d = plan.d ?? 1
+  if (d * (close - plan.entry) > 0 && d * (support - plan.stop) > 0 && d * (close - support) > 0) {
     plan.initialStop ??= plan.stop
     plan.stop = String(support)
   }

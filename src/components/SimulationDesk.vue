@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, watch, onMounted, onUnmounted, ref } from 'vue'
-import { strategies, defaults, ticker, timeframe } from './entryStrategies'
+import { strategies, defaults, ticker, timeframe, biasLabel } from './entryStrategies'
 import EntryFields from './EntryFields.vue'
 import './styles/entry-dialog.css'
 type Params = typeof defaults
 const params = ref({ ...defaults })
 const nameOf = (key?: string) => strategies.find((t) => t[0] === (key || 'EMA-ENTRY-01'))?.[1]
 type Plan = {
+  d?: number
   reviewNote?: string
   strategyName?: string
   interval?: string
@@ -90,6 +91,7 @@ type Run = {
   ledger: {
     id: string
     at: number
+    d?: number
     side: string
     qty: string
     price: string
@@ -182,6 +184,7 @@ function loadVersion(v: Run['versions'][number]) {
     reward = 2,
     interval = '1h',
     multi = false,
+    bias = 'long',
   } = v
   params.value = {
     strategy,
@@ -194,6 +197,7 @@ function loadVersion(v: Run['versions'][number]) {
     reward,
     interval,
     multi,
+    bias,
   }
   fee.value = v.fee
   slip.value = v.slip
@@ -255,7 +259,7 @@ onUnmounted(() => clearInterval(timer))
     <header class="page-heading">
       <div>
         <h1>{{ tabs[page] }}</h1>
-        <p>现货模拟 · 按策略周期收盘确认 · 北京时间 · 无实盘下单权限</p>
+        <p>现货行情 · 模拟空头按 1 倍资金占用，不借币、不计借币利息 · 北京时间</p>
       </div>
     </header>
     <p v-if="error || message" role="status" class="notice warning">{{ error || message }}</p>
@@ -263,7 +267,7 @@ onUnmounted(() => clearInterval(timer))
       <template v-if="page === 0">
         <section class="panel">
           <div class="tools">
-            <h2>{{ live?.paused ? '已暂停新增' : '现货策略 · 仅做多' }}</h2>
+            <h2>{{ live?.paused ? '已暂停新增' : '现货策略监控' }}</h2>
             <button class="btn" @click="act('scan')">立即扫描</button>
             <button class="btn primary" @click="configure()">添加策略</button>
           </div>
@@ -285,7 +289,11 @@ onUnmounted(() => clearInterval(timer))
               <tbody>
                 <tr v-for="[k, m] in active" :key="k">
                   <td>{{ ticker(k) }}</td>
-                  <td>{{ nameOf(m.spec?.strategy) }} · {{ timeframe(m.spec) }} · v{{ m.spec?.version }}</td>
+                  <td>
+                    {{ nameOf(m.spec?.strategy) }} · {{ timeframe(m.spec) }} · {{ biasLabel(m.spec) }} · v{{
+                      m.spec?.version
+                    }}
+                  </td>
                   <td>
                     {{ m.price || '—' }}
                     <p>{{ time(m.quoteAt) }}</p>
@@ -386,9 +394,8 @@ onUnmounted(() => clearInterval(timer))
         <p v-if="!live?.plans.length">暂无计划。</p>
         <article v-for="p in live?.plans.slice().reverse()" :key="p.id">
           <b
-            >{{ ticker(p.symbol) }} · {{ p.strategyName || 'EMA 上穿' }} {{ p.interval }} · v{{
-              p.version || 1
-            }}　{{ p.status }}</b
+            >{{ ticker(p.symbol) }} · {{ p.d === -1 ? '模拟空' : '多' }} · {{ p.strategyName || 'EMA 上穿' }}
+            {{ p.interval }} · v{{ p.version || 1 }}　{{ p.status }}</b
           >　{{ time(p.end) }}　{{ p.reason }}
           <p>{{ p.evidence }} · {{ p.reviewNote || '' }} 截止 {{ time(p.until) }}</p>
           <p>
@@ -440,14 +447,22 @@ onUnmounted(() => clearInterval(timer))
           </div>
           <p>审批通过后进入待成交。报价越界或超时会取消入场，已持仓可按下一次报价模拟全平。</p>
           <article v-for="p in live?.plans.filter((x) => x.status === '已预留')" :key="p.id">
-            {{ ticker(p.symbol) }} · {{ p.strategyName }} {{ p.interval }} · 待成交　批准于
-            {{ time(p.approvedAt || 0) }}　数量 {{ p.qty }}　有效区间 {{ p.min }}～{{ p.max }}
+            {{ ticker(p.symbol) }} · {{ p.d === -1 ? '模拟空' : '多' }} · {{ p.strategyName }}
+            {{ p.interval }} · 待成交　批准于 {{ time(p.approvedAt || 0) }}　数量 {{ p.qty }}　有效区间
+            {{ p.min }}～{{ p.max }}
           </article>
           <article v-for="p in positions" :key="p.id">
-            {{ ticker(p.symbol) }} · {{ p.strategyName }} {{ p.interval }}　{{ p.qty }}
+            {{ ticker(p.symbol) }} · {{ p.d === -1 ? '模拟空' : '多' }} · {{ p.strategyName }}
+            {{ p.interval }}　{{ p.qty }}
             <p>
               开仓 {{ p.entry }} · 最新估值 {{ p.mark }} · 浮盈亏
-              {{ fmt(Number(p.mark) * Number(p.qty) - Number(p.basis)) }} U
+              {{
+                fmt(
+                  (p.d === -1 ? 2 * Number(p.entry) - Number(p.mark) : Number(p.mark)) * Number(p.qty) -
+                    Number(p.basis),
+                )
+              }}
+              U
             </p>
             　止损 {{ p.stop }}　目标 {{ p.target }}
             <button class="btn" :disabled="!!p.exit" @click="act('paper-exit', { positionId: p.id })">
@@ -469,7 +484,7 @@ onUnmounted(() => clearInterval(timer))
                   {{ s.plans.filter((p) => p.account === a.id && Number(p.pnl) > 0).length }} 笔　亏损
                   {{ s.plans.filter((p) => p.account === a.id && Number(p.pnl) < 0).length }} 笔
                 </p>
-                <p>现金 {{ fmt(a.cash) }}　冻结 {{ fmt(a.frozen) }}　市值 {{ fmt(a.market) }}</p>
+                <p>现金 {{ fmt(a.cash) }}　冻结 {{ fmt(a.frozen) }}　持仓权益 {{ fmt(a.market) }}</p>
                 <p>
                   已实现 {{ fmt(a.realized) }}　浮盈亏 {{ fmt(+a.equity - 1000 - Number(a.realized)) }}　费用
                   {{ fmt(a.fees) }}
@@ -498,7 +513,10 @@ onUnmounted(() => clearInterval(timer))
                   </thead>
                   <tbody>
                     <tr v-for="p in s.plans.filter((x) => x.status === '已平').reverse()" :key="p.id">
-                      <td>{{ ticker(p.symbol) }} · {{ p.strategyName || 'EMA 上穿' }} {{ p.interval }}</td>
+                      <td>
+                        {{ ticker(p.symbol) }} · {{ p.d === -1 ? '模拟空' : '多' }} ·
+                        {{ p.strategyName || 'EMA 上穿' }} {{ p.interval }}
+                      </td>
                       <td>{{ time(p.entryAt || 0) }}</td>
                       <td>{{ p.entry }}</td>
                       <td>{{ p.exitPrice }}</td>
@@ -529,7 +547,7 @@ onUnmounted(() => clearInterval(timer))
                     <tr v-for="r in s.ledger" :key="r.id + r.side">
                       <td>{{ time(r.at) }}</td>
                       <td>{{ r.id.split('/')[2] }} / {{ r.id.slice(-1) }}</td>
-                      <td>{{ r.side }}</td>
+                      <td>{{ r.d === -1 ? (r.side === '卖' ? '卖出开空' : '买回平空') : r.side }}</td>
                       <td>{{ r.price }} × {{ r.qty }}</td>
                       <td>{{ fmt(r.fee, 8) }}</td>
                       <td>{{ fmt(r.delta) }}</td>

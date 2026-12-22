@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
-import { strategies, defaults, ticker, timeframe } from './entryStrategies'
+import { strategies, defaults, ticker, timeframe, biasLabel } from './entryStrategies'
 import EntryFields from './EntryFields.vue'
 import './styles/entry-dialog.css'
 
@@ -163,6 +163,7 @@ function configure(key?: string) {
       reward = 2,
       interval = '1h',
       multi = false,
+      bias = strategy === 'ST-001' ? 'both' : 'long',
     } = saved
     entry.value = {
       strategy,
@@ -175,6 +176,7 @@ function configure(key?: string) {
       reward,
       interval,
       multi,
+      bias,
     }
   }
   config.value = { ...costDefaults, ...saved }
@@ -447,7 +449,10 @@ async function act(action: string, body: object = {}) {
             <tbody>
               <tr v-for="(m, k) in batch.markets" :key="k">
                 <td>{{ ticker(k) }}</td>
-                <td>{{ strategyName(m.config.strategy) }} · {{ timeframe(m.config) }}</td>
+                <td>
+                  {{ strategyName(m.config.strategy) }} · {{ timeframe(m.config) }} ·
+                  {{ biasLabel(m.config) }}
+                </td>
                 <td>
                   {{ m.enabled ? (m.error ? '异常' : states[m.view.state] || m.view.state) : '已停用' }}
                 </td>

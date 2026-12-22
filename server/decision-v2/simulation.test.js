@@ -575,3 +575,83 @@ test('日线过滤，4h 拐点须右侧两根收盘，浮盈才上移止损', as
   assert.equal(plan.stop, '7')
   assert.equal(plan.initialStop, '5')
 })
+
+test('双向现货模拟空单需审批，冻结本金，买回结算双边手续费和滑点', async () => {
+  const { reviewCsv } = await import('./export.js')
+  for (const win of [true, false]) {
+    const s = createRun('实时', { bias: 'both' })
+    for (const b of [...warm, { ...bar(30, 98), l: 98, h: 99 }]) closeBar(s, btc, b, b.t + hour)
+    const p = s.plans[0]
+    assert.equal(p.d, -1)
+    assert.equal(p.status, '待审')
+    assert.ok(+p.stop > 98 && +p.target < 98)
+    quote(s, btc, 98, end + 100)
+    assert.equal(s.ledger.length, 0)
+    review(s, { planId: p.id, accountId: 'B', revision: p.revision, decision: 'approve' }, end + 200)
+    assert.ok(+balance(s, s.accounts.B).frozen > 0)
+    quote(s, btc, 98, end + 300)
+    assert.equal(p.status, '持仓')
+    assert.ok(+p.entry < 98 && +s.accounts.B.cash < 1000)
+    quote(s, btc, 97, end + 400)
+    assert.ok(+balance(s, s.accounts.B).equity > 1000)
+    quote(s, btc, win ? 90 : 105, end + 500)
+    assert.equal(p.status, '已平')
+    assert.equal(+p.pnl > 0, win)
+    assert.deepEqual(
+      s.ledger.map((x) => x.side),
+      ['卖', '买'],
+    )
+    assert.ok(Math.abs(+p.pnl - ((p.entry - p.exitPrice) * p.qty - Number(s.accounts.B.fees))) < 1e-8)
+    assert.ok(Math.abs(+s.accounts.B.cash - 1000 - p.pnl) < 1e-8)
+    const csv = reviewCsv({ ...s, accounts: Object.values(s.accounts) })
+    assert.match(csv, /模拟空/)
+    assert.doesNotMatch(csv, /"-0.01"/)
+  }
+})
+test('仅做空过滤金叉，双向识别死叉、看跌吞没、跌破反抽和下降趋势', async () => {
+  const { evaluate, parameters } = await import('./strategies.js')
+  assert.throws(() => parameters({ bias: 'bad' }))
+  const run = (strategy, bars, bias = 'both') => {
+    const s = createRun('实时', { strategy, bias, ...free })
+    for (const b of bars) closeBar(s, btc, b, b.t + hour)
+    return s
+  }
+  assert.equal(run('EMA-ENTRY-01', cross, 'short').plans.length, 0)
+  const down = { ...bar(30, 98), h: 99, l: 98 }
+  assert.equal(run('macd', [...Array.from({ length: 35 }, (_, i) => bar(i - 5)), down]).plans[0].d, -1)
+  assert.equal(run('candle', [...cross, { ...down, t: end, o: 100, h: 100 }]).plans[0].d, -1)
+  const retest = run('breakout', [...warm, down, { ...down, t: end, o: 98.5 }]).plans[0]
+  assert.equal(retest.stop, '99')
+  assert.equal(retest.d, -1)
+  const m = {
+    n: 60,
+    bars: [{ c: 102 }, { c: 97 }],
+    fast: 98,
+    slow: 100,
+    shortContext: { support: 105, reason: '' },
+  }
+  assert.ok(
+    evaluate(m, parameters({ strategy: 'trend', multi: true, bias: 'both' }), { fast: 101, slow: 102 }),
+  )
+  assert.equal(m.d, -1)
+  assert.equal(m.support, 105)
+})
+test('空头趋势使用下行日线和降低的结构高点，止损只下移', async () => {
+  const { trendContext, trail } = await import('./bindings.js')
+  const days = Array.from({ length: 25 }, (_, i) => ({ t: i * 24 * hour, c: 150 - i }))
+  const four = [10, 11, 14, 11, 9, 6, 9, 12, 16, 12, 10, 8, 11, 12].map((c, i) => ({
+    t: 24 * 24 * hour + i * 4 * hour,
+    c: 100 - c,
+    h: 101 - c,
+    l: 99 - c,
+  }))
+  const ctx = trendContext(days, four, four.at(-1).t + 4 * hour, -1)
+  assert.equal(ctx.reason, '')
+  assert.equal(ctx.support, 93)
+  const p = { entry: '94', d: -1, stop: '97' }
+  trail(p, 96, 95)
+  assert.equal(p.stop, '97')
+  trail(p, 93, 90)
+  trail(p, 94, 90)
+  assert.equal(p.stop, '93')
+})

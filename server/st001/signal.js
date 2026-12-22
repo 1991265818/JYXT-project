@@ -94,7 +94,10 @@ export function evaluate(m, at) {
       state.n++
       state.end = bar.end
       state.bars = hourly.rows.filter((row) => row.end <= bar.end)
-      if (m.config.multi) state.context = trendContext(frames['1d'].rows, frames['4h'].rows, bar.end)
+      if (m.config.multi) {
+        state.context = trendContext(frames['1d'].rows, frames['4h'].rows, bar.end)
+        state.shortContext = trendContext(frames['1d'].rows, frames['4h'].rows, bar.end, -1)
+      }
       triggered = evaluateEntry(state, m.config, previous) && bar.end === at
     }
     const bar = hourly.rows.at(-1),
@@ -102,10 +105,10 @@ export function evaluate(m, at) {
     const stop =
       triggered && (m.config.multi || m.config.strategy === 'breakout')
         ? state.support
-        : price * (1 - m.config.stopPct / 100)
+        : price * (1 - (state.d * m.config.stopPct) / 100)
     return (m.view = {
       at,
-      d: 1,
+      d: triggered ? state.d : 0,
       env: 0,
       day: frames['1d'].rows.at(-1).direction,
       bar,
@@ -164,6 +167,10 @@ export function evaluate(m, at) {
       score: Object.values(parts).reduce((a, v) => a + (v ?? 0), 0),
       ...extra,
     })
+  }
+  if ((m.config?.bias === 'long' && d === -1) || (m.config?.bias === 'short' && d === 1)) {
+    delete m.touch
+    return finish('WATCHING', '当前趋势与配置方向不符')
   }
   if (!d || env === -d || !structure) {
     delete m.touch

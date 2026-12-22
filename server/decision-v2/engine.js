@@ -1,5 +1,5 @@
 import { asset, trail, durations, trendContext } from '../decision-v2/bindings.js'
-import { evaluate, parameters, names } from './strategies.js'
+import { evaluate, parameters, names, shortNames } from './strategies.js'
 import Decimal from 'decimal.js'
 
 const D = Decimal.clone({ precision: 36 })
@@ -60,10 +60,35 @@ export function validate(rows, at, period = hour) {
   return bars
 }
 
+// Synthetic shorts lock one notional in cash. Sale proceeds cannot be reused.
+function valueAt(p, price) {
+  return p.d === -1 ? D(p.entry).mul(2).minus(price) : D(price)
+}
+function stopped(p, price) {
+  return p.d === -1 ? D(price).gte(p.stop) : D(price).lte(p.stop)
+}
+function entryAt(p, price) {
+  const short = p.d === -1
+  const entry = D(price)
+    .mul(short ? D(1).minus(p.slip) : D(1).plus(p.slip))
+    .toNearest(p.tick, short ? D.ROUND_FLOOR : D.ROUND_CEIL)
+  if (
+    stopped(p, price) ||
+    (short ? D(price).lte(p.target) : D(price).gte(p.target)) ||
+    D(price).lt(p.min) ||
+    D(price).gt(p.max) ||
+    entry.lt(p.min) ||
+    entry.gt(p.max)
+  )
+    return null
+  return entry
+}
 function exitPrice(p, price) {
+  if (p.d === -1) return D(price).mul(D(1).plus(p.slip)).toNearest(p.tick, D.ROUND_CEIL)
   return floor(D(price).mul(D(1).minus(p.slip)), p.tick)
 }
 function proceeds(p, price) {
+  if (p.d === -1) return exitPrice(p, price).mul(D(1).plus(p.fee))
   return exitPrice(p, price).mul(D(1).minus(p.fee))
 }
 function cost(p, price) {
@@ -73,10 +98,17 @@ export function balance(s, a) {
   const plans = s.plans.filter((p) => p.account === a.id)
   const held = plans.filter(open),
     reserved = plans.filter((p) => p.status === '已预留')
-  const market = sum(held, (p) => D(p.mark).mul(p.qty))
+  const market = sum(held, (p) => valueAt(p, p.mark).mul(p.qty))
   const frozen = sum(reserved, (p) => cost(p, p.max).mul(p.qty))
   const risk = sum(reserved, (p) => p.risk).plus(
-    sum(held, (p) => D.max(0, D(p.mark).minus(proceeds(p, p.stop))).mul(p.qty)),
+    sum(held, (p) =>
+      D.max(
+        0,
+        D(p.mark)
+          .minus(proceeds(p, p.stop))
+          .mul(p.d ?? 1),
+      ).mul(p.qty),
+    ),
   )
   const equity = market.plus(a.cash)
   return {
@@ -130,7 +162,7 @@ function size(s, p, at) {
   if (a.lock) return '日损达到 2%'
   if (a.count >= 3) return '当日已开仓 3 次'
   if (a.cool > at) return '亏损冷静期'
-  if (D(p.min).gt(p.max) || D(p.stop).lte(0)) return '价格刻度不满足条件'
+  if (D(p.min).gt(p.max) || D(p.stop).lte(0) || D(p.target).lte(0)) return '价格刻度不满足条件'
   if (
     s.plans.some(
       (x) => x !== p && x.account === a.id && asset(x.symbol) === asset(p.symbol) && (open(x) || pending(x)),
@@ -146,8 +178,11 @@ function size(s, p, at) {
       .minus(risk),
   )
   const unit = cost(p, p.max),
-    loss = unit.minus(proceeds(p, p.stop)),
-    gain = proceeds(p, p.target).minus(unit)
+    worst = p.d === -1 ? D(p.min).mul(D(1).minus(p.fee)) : unit,
+    loss = worst.minus(proceeds(p, p.stop)).mul(p.d ?? 1),
+    gain = proceeds(p, p.target)
+      .minus(worst)
+      .mul(p.d ?? 1)
   if (loss.lte(0) || gain.lte(0) || budget.lte(0)) return '净收益或可用风险不足'
   const qty = floor(
     D.min(p.qty ?? Infinity, p.maximum ?? Infinity, budget.div(loss), available.div(unit)),
@@ -174,13 +209,7 @@ export function review(s, b, at) {
   if (b.decision !== 'approve') throw Error('审核参数错误')
   const m = s.markets[p.symbol]
   if (m.error || !m.quoteAt || at - m.quoteAt > 10000) throw Error('无新鲜报价')
-  if (
-    D(m.price).lte(p.stop) ||
-    m.quoteAt <= p.after ||
-    D(m.price).lt(p.min) ||
-    D(m.price).mul(D(1).plus(p.slip)).gt(p.max)
-  )
-    throw Error('请等待计划生成后的区间内报价')
+  if (m.quoteAt <= p.after || !entryAt(p, m.price)) throw Error('请等待计划生成后的区间内报价')
   const reason = size(s, p, at)
   if (reason) throw Error(reason)
   p.reviewNote = note
@@ -210,14 +239,18 @@ export function closeBar(s, symbol, bar, at, allow = true) {
   m.direction = m.fast > m.slow ? '多' : m.fast < m.slow ? '空' : '中性'
   if (config.multi && m.higher) {
     m.context = trendContext(m.higher.days, m.higher.four, end)
+    m.shortContext = trendContext(m.higher.days, m.higher.four, end, -1)
     for (const plan of s.plans)
-      if (plan.symbol === symbol && open(plan) && end > plan.entryAt) trail(plan, m.context.support, +bar.c)
+      if (plan.symbol === symbol && open(plan) && end > plan.entryAt)
+        trail(plan, plan.d === -1 ? m.shortContext.support : m.context.support, +bar.c)
   }
   const hit = evaluate(m, config, previous)
   if (!allow || !hit || s.paused || at >= end + 900000) return
   if (s.signals.some((x) => x.symbol === symbol && x.end === end)) return
   const id = [config.strategy + '@' + (config.version ?? 1), 'spot', symbol, end].join('/')
+  const d = m.d
   s.signals.push({
+    d,
     id,
     symbol,
     end,
@@ -239,11 +272,12 @@ export function closeBar(s, symbol, bar, at, allow = true) {
   const stop =
     config.multi || config.strategy === 'breakout'
       ? D(m.support)
-      : price.mul(D(1).minus(D(config.stopPct).div(100)))
+      : price.mul(D(1).minus(D(config.stopPct).mul(d).div(100)))
   const down = (k) => floor(price.mul(k), config.tick).toString()
   for (const account of s.mode === '实时' ? ['B'] : Object.keys(s.accounts)) {
     const p = {
       ...config,
+      d,
       id: id + '/' + account,
       account,
       symbol,
@@ -252,9 +286,12 @@ export function closeBar(s, symbol, bar, at, allow = true) {
       until: end + 900000,
       min: price.mul('.999').toNearest(config.tick, D.ROUND_CEIL).toString(),
       max: down('1.001'),
-      stop: floor(stop, config.tick).toString(),
-      target: floor(price.plus(price.minus(stop).mul(config.reward)), config.tick).toString(),
-      strategyName: names[config.strategy],
+      stop: stop.toNearest(config.tick, d === -1 ? D.ROUND_CEIL : D.ROUND_FLOOR).toString(),
+      target: price
+        .plus(price.minus(stop).mul(config.reward))
+        .toNearest(config.tick, d === -1 ? D.ROUND_CEIL : D.ROUND_FLOOR)
+        .toString(),
+      strategyName: (d === -1 ? shortNames : names)[config.strategy],
       evidence: m.condition,
       revision: 0,
     }
@@ -266,13 +303,13 @@ export function closeBar(s, symbol, bar, at, allow = true) {
 
 function fill(s, p, price, at, reason) {
   const a = s.accounts[p.account],
-    buy = !open(p)
+    entering = !open(p)
   const amount = D(price).mul(p.qty),
     fee = amount.mul(p.fee)
-  const delta = (buy ? amount.neg() : amount).minus(fee)
+  const delta = (entering ? amount.neg() : valueAt(p, price).mul(p.qty)).minus(fee)
   a.cash = D(a.cash).plus(delta).toString()
   a.fees = D(a.fees).plus(fee).toString()
-  if (buy) {
+  if (entering) {
     p.entry = String(price)
     p.entryAt = at
     p.basis = delta.neg().toString()
@@ -285,13 +322,14 @@ function fill(s, p, price, at, reason) {
     p.pnl = delta.minus(p.basis).toString()
     p.actualR = D(p.pnl).div(p.risk).toString()
     a.losses = D(p.pnl).lt(0) ? a.losses + 1 : 0
-    if (a.losses >= 2 || D(price).lte(p.stop)) a.cool = at + (a.losses >= 2 ? hour : 900000)
+    if (a.losses >= 2 || stopped(p, price)) a.cool = at + (a.losses >= 2 ? hour : 900000)
   }
-  transition(s, p, buy ? '持仓' : '已平', at, reason)
+  transition(s, p, entering ? '持仓' : '已平', at, reason)
   s.ledger.push({
     id: p.id,
     at,
-    side: buy ? '买' : '卖',
+    side: entering !== (p.d === -1) ? '买' : '卖',
+    d: p.d ?? 1,
     price: String(price),
     qty: p.qty,
     fee: String(fee),
@@ -315,13 +353,18 @@ export function quote(s, symbol, price, at, range = null) {
   for (const p of plans.filter(open)) {
     p.mark = String(price)
     const due = p.deadline != null && at >= p.deadline
-    if (D(price).lte(p.stop) || D(price).gte(p.target) || (p.exit && at > p.exit) || due)
+    if (
+      stopped(p, price) ||
+      (p.d === -1 ? D(price).lte(p.target) : D(price).gte(p.target)) ||
+      (p.exit && at > p.exit) ||
+      due
+    )
       fill(
         s,
         p,
-        exitPrice(p, D.min(price, p.target)),
+        exitPrice(p, p.d === -1 ? D.max(price, p.target) : D.min(price, p.target)),
         at,
-        D(price).lte(p.stop)
+        stopped(p, price)
           ? '止损或跳空'
           : due
             ? at - p.deadline > 10000
@@ -338,8 +381,8 @@ export function quote(s, symbol, price, at, range = null) {
       continue
     }
     if (at <= p.after) continue
-    const entry = D(price).mul(D(1).plus(p.slip)).toNearest(p.tick, D.ROUND_CEIL)
-    if (D(price).lte(p.stop) || D(price).lt(p.min) || entry.gt(p.max)) {
+    const entry = entryAt(p, price)
+    if (!entry) {
       transition(s, p, '失效', at, '价格越界 ' + price)
       continue
     }
@@ -353,8 +396,8 @@ export function quote(s, symbol, price, at, range = null) {
   for (const p of plans.filter(open)) {
     p.mark = String(range?.c ?? price)
     if (!range) continue
-    const stop = D(range.l).lte(p.stop),
-      target = D(range.h).gte(p.target)
+    const stop = stopped(p, p.d === -1 ? range.h : range.l),
+      target = p.d === -1 ? D(range.l).lte(p.target) : D(range.h).gte(p.target)
     if (stop || target)
       fill(
         s,

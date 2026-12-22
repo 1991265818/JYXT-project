@@ -1,5 +1,5 @@
 import { asset, trail } from '../decision-v2/bindings.js'
-import { parameters } from '../decision-v2/strategies.js'
+import { parameters, directionMode } from '../decision-v2/strategies.js'
 import Decimal from 'decimal.js'
 import { step, evaluate } from './signal.js'
 const D = Decimal.clone({ precision: 32 })
@@ -57,7 +57,9 @@ export function options(b) {
     delay,
     eventStart,
     eventEnd,
-    ...(b.strategy && b.strategy !== 'ST-001' ? parameters(b) : { strategy: 'ST-001' }),
+    ...(b.strategy && b.strategy !== 'ST-001'
+      ? parameters(b)
+      : { strategy: 'ST-001', bias: directionMode(b.bias ?? 'both') }),
   }
 }
 // Cost in basis points of entry notional, or an explicit unit cost for the fixed-cost experiment.
@@ -228,7 +230,12 @@ export function onClose(s, k, t, now, missed) {
   const v = evaluate(m, t)
   if (m.config.multi)
     for (const plan of s.plans) {
-      if (plan.symbol === k && open(plan)) trail(plan, m.entryState?.support, m.frames['5m'].rows.at(-1).c)
+      if (plan.symbol === k && open(plan))
+        trail(
+          plan,
+          (plan.d === -1 ? m.entryState?.shortContext : m.entryState?.context)?.support,
+          m.frames['5m'].rows.at(-1).c,
+        )
     }
   for (const p of s.plans.filter((p) => p.symbol === k && waiting(p))) {
     const b = m.frames['5m'].rows.at(-1)
