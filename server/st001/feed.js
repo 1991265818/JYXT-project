@@ -2,17 +2,17 @@ import { sourceConfig } from '../public-market.js'
 import { periods, boundary, parseBar, symbols, step, advance } from './signal.js'
 import { quote, onClose } from './paper.js'
 
-export function futuresReader(env, transport, direct) {
+export function futuresReader(env, transport, direct, market = 'usdm', allowed = symbols) {
   const pending = new Map()
   return async function read(kind, k, interval, start, end, limit) {
-    const source = sourceConfig(env, 'usdm')
+    const source = sourceConfig(env, market)
     const path = { clock: '/time', spec: '/exchangeInfo', bars: '/klines', quote: '/trades' }[kind]
-    if (!path || (k && !symbols.includes(k))) throw Error('无效合约请求')
+    if (!path || (k && !allowed.includes(k))) throw Error('无效合约请求')
     const url = new URL(source.rest + source.prefix + path)
     if (kind === 'bars')
       url.search = new URLSearchParams({ symbol: k, interval, startTime: start, endTime: end - 1, limit })
     if (kind === 'quote') url.search = new URLSearchParams({ symbol: k, limit: 1 })
-    const key = 'usdm|' + url.href
+    const key = market + '|' + url.href
     if (!pending.has(key)) {
       const task = (async () => {
         const r = await (source.mode === 'direct' ? direct : transport).fetch(url, {
@@ -22,7 +22,7 @@ export function futuresReader(env, transport, direct) {
           signal: AbortSignal.timeout(8000),
         })
         if (!r.ok) {
-          const e = Error('U 本位合约 ' + path + ' HTTP ' + r.status)
+          const e = Error('合约 ' + path + ' HTTP ' + r.status)
           e.wait = Number(r.headers.get('retry-after')) * 1000
           throw e
         }
@@ -38,7 +38,10 @@ export function futuresReader(env, transport, direct) {
     if (kind === 'spec') {
       const item = data.symbols?.find(
         (x) =>
-          x.symbol === k && x.status === 'TRADING' && x.contractType === 'PERPETUAL' && x.quoteAsset === 'USDT',
+          x.symbol === k &&
+          x.status === 'TRADING' &&
+          x.contractType === 'PERPETUAL' &&
+          x.quoteAsset === (market === 'coinm' ? 'USD' : 'USDT'),
       )
       const filter = (n) => item?.filters.find((f) => f.filterType === n)
       const lot = filter('LOT_SIZE')
@@ -47,9 +50,10 @@ export function futuresReader(env, transport, direct) {
         step: lot?.stepSize,
         minQty: lot?.minQty,
         maximum: lot?.maxQty,
-        minimum: filter('MIN_NOTIONAL')?.notional,
+        minimum: market === 'coinm' ? '1' : filter('MIN_NOTIONAL')?.notional,
+        ...(market === 'coinm' && { contractSize: item?.contractSize }),
       }
-      if (!Object.values(spec).every((x) => Number.isFinite(+x) && +x > 0)) throw Error('未验证 U 本位永续规格')
+      if (!Object.values(spec).every((x) => Number.isFinite(+x) && +x > 0)) throw Error('未验证永续合约规格')
       return spec
     }
     return data

@@ -159,7 +159,15 @@ export function createApiMiddleware({ env, databaseFile, openWebSocket }) {
     read: futuresReader(env, transport, directTransport),
     watch: () => getDatabase().publicWatchlist.list('usdm'),
   })
+  const coinSymbols = ['BTCUSD_PERP', 'ETHUSD_PERP']
+  const coinContracts = process.env.DECISION_SIM_DISABLED === '1' ? null : lazyContract({
+    file: databaseFile === ':memory:' ? databaseFile : join(dirname(databaseFile), 'decision-coinm.sqlite'),
+    marketType: 'coinm', allowed: coinSymbols, source: 'https://dapi.binance.com',
+    read: futuresReader(env, transport, directTransport, 'coinm', coinSymbols),
+    watch: () => getDatabase().publicWatchlist.list('coinm'),
+  })
   const handlers = new Map([
+    ...(coinContracts?.handlers ?? []),
     ...(contracts?.handlers ?? []),
     ...(simulation?.handlers ?? []),
     ...['settings','diagnostics','account-check'].map(name => ['/api/system/'+name,systemSettings]),
@@ -337,7 +345,7 @@ export function createApiMiddleware({ env, databaseFile, openWebSocket }) {
     fundingOrderWs.close()
     fundingExitWs.close()
     spotWs.close()
-    return streamsClosing=Promise.all([contracts?.close(),fundingLive.close(), funding.close(), alpha.close()])
+    return streamsClosing=Promise.all([contracts?.close(),coinContracts?.close(),fundingLive.close(), funding.close(), alpha.close()])
   }
   middleware.closeStreams = closeStreams
   middleware.startNews = liveNews.start

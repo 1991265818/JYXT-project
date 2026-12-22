@@ -15,7 +15,15 @@ type View = {
   parts: Record<string, number | null>
   times: Record<string, number>
 }
-type Config = { cost: number; funding: number; fixed: number; cutoff: number; delay: number }
+type Config = Partial<typeof defaults> & {
+  eventStart?: number
+  eventEnd?: number
+  cost: number
+  funding: number
+  fixed: number
+  cutoff: number
+  delay: number
+}
 type Market = {
   enabled: boolean
   view: View
@@ -29,6 +37,7 @@ type Market = {
   missed: number
 }
 type Plan = {
+  config?: Config
   recheckable: boolean
   id: string
   symbol: string
@@ -80,9 +89,9 @@ type Batch = {
   drawdown: string
   reports: { id: string; created: number; symbol: string; start: number; end: number }[]
 }
-const props = defineProps<{ page: number; initial: string }>()
+const props = defineProps<{ page: number; initial: string; market: string }>()
 const emit = defineEmits<{ navigate: [number]; consumed: [] }>()
-const titles = ['策略监控', '策略配置', '交易计划与审批', '模拟交易单', '回测复盘']
+const titles = ['策略监控', '交易计划与审批', '模拟交易单']
 const states: Record<string, string> = {
   WATCHING: '观察中',
   WAIT_PULLBACK: '等待回踩',
@@ -129,20 +138,63 @@ const reasons: Record<string, string> = {
 }
 const reason = (key: string) => reasons[key] || key
 const config = ref<Config>({ cost: 10, funding: 0, fixed: 0, cutoff: 23, delay: 3 })
+const strategies = [
+  ['trend', '趋势跟随', '上升趋势中，回调后重新收在快线上方'],
+  ['breakout', '突破回踩', '突破前高后，回踩并收回突破位上方'],
+  ['candle', 'K 线看涨吞没', '阳线实体覆盖上一根阴线实体'],
+  ['macd', 'MACD 金叉', 'DIF 上穿 DEA'],
+  ['EMA-ENTRY-01', 'EMA 上穿', '快线从下方上穿慢线'],
+  ['ST-001', 'ST-001 多周期回调', '4h 过滤、1h 定向、15m 定位、5m 确认'],
+]
+const defaults = {
+  strategy: 'trend',
+  fastPeriod: 12,
+  slowPeriod: 26,
+  signalPeriod: 9,
+  lookback: 20,
+  retest: 5,
+  stopPct: 2,
+  reward: 2,
+}
+const entry = ref({ ...defaults })
+const dialog = ref<HTMLDialogElement>()
+const costDefaults = { cost: 10, funding: 0, fixed: 0, cutoff: 23, delay: 3 }
+function configure(key?: string) {
+  if (key) symbol.value = key
+  const saved = batch.value?.markets[symbol.value]?.config
+  entry.value = { ...defaults }
+  if (saved) {
+    const {
+      strategy = 'ST-001',
+      fastPeriod = 12,
+      slowPeriod = 26,
+      signalPeriod = 9,
+      lookback = 20,
+      retest = 5,
+      stopPct = 2,
+      reward = 2,
+    } = saved
+    entry.value = { strategy, fastPeriod, slowPeriod, signalPeriod, lookback, retest, stopPct, reward }
+  }
+  config.value = { ...costDefaults, ...saved }
+  const localInput = (at?: number) => (at ? new Date(at + 28800000).toISOString().slice(0, 16) : '')
+  eventStart.value = localInput(saved?.eventStart)
+  eventEnd.value = localInput(saved?.eventEnd)
+  dialog.value?.showModal()
+}
+const strategyName = (key?: string) => strategies.find((item) => item[0] === (key ?? 'ST-001'))?.[1]
 const eventStart = ref(''),
   eventEnd = ref('')
 const controls = computed(() => ({
   ...config.value,
+  ...entry.value,
   eventStart: eventStart.value ? Date.parse(eventStart.value + '+08:00') : null,
   eventEnd: eventEnd.value ? Date.parse(eventEnd.value + '+08:00') : null,
 }))
-const symbol = ref(props.initial || 'BTCUSDT'),
-  days = ref(30),
+const symbols = props.market === 'coinm' ? ['BTCUSD_PERP', 'ETHUSD_PERP'] : ['BTCUSDT', 'ETHUSDT']
+const symbol = ref(symbols.includes(props.initial) ? props.initial : symbols[0]),
   batch = ref<Batch>(),
-  selected = ref('live'),
   notes = ref<Record<string, string>>({})
-const sample = ref('')
-watch(symbol, () => (sample.value = ''))
 const error = ref(''),
   busy = ref(false),
   now = ref(Date.now()),
@@ -158,11 +210,11 @@ function announce(s: Batch) {
       if (localStorage.getItem(plan.id)) continue
       localStorage.setItem(plan.id, 'seen')
     } catch {}
-    notification.value = plan.symbol + ' · ST-001 ' + (plan.d === 1 ? '做多' : '做空') + '计划待审批'
+    notification.value = plan.symbol + ' · ' + (plan.d === 1 ? '做多' : '做空') + '计划待审批'
   }
   if (!s.plans.some((p) => p.state === 'PENDING')) notification.value = ''
 }
-const path = '/api/system/decision/st001/'
+const path = '/api/system/decision/st001/' + (props.market === 'coinm' ? 'coinm/' : '')
 const time = (at?: number) =>
   at ? new Date(at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '—'
 const fmt = (x?: number | string | null) =>
@@ -173,7 +225,7 @@ const pending = computed(() => batch.value?.plans.filter((p) => p.state === 'PEN
 const items = computed(
   () =>
     batch.value?.plans
-      .filter((p) => props.page !== 3 || ['APPROVED', 'OPEN', 'CLOSED'].includes(p.state))
+      .filter((p) => props.page !== 2 || ['APPROVED', 'OPEN', 'CLOSED'].includes(p.state))
       .slice()
       .reverse() || [],
 )
@@ -187,7 +239,7 @@ let sequence = 0,
   timer = 0
 async function load() {
   const seq = ++sequence,
-    id = props.page === 4 ? selected.value : 'live'
+    id = 'live'
   try {
     const r = await fetch(path + 'status?id=' + encodeURIComponent(id), { cache: 'no-store' })
     const data = await r.json()
@@ -211,10 +263,11 @@ watch(
   { immediate: true },
 )
 onMounted(() => {
+  if (props.initial) configure(props.initial)
   emit('consumed')
   timer = window.setInterval(() => {
     now.value = Date.now()
-    if (!busy.value && (props.page !== 4 || selected.value === 'live')) void load()
+    if (!busy.value) void load()
   }, 3000)
 })
 onUnmounted(() => clearInterval(timer))
@@ -230,28 +283,13 @@ async function act(action: string, body: object = {}) {
     })
     const result = await response.json()
     if (!response.ok) throw Error(reason(result.message))
-    if (action === 'replay') {
-      selected.value = result.runId
-      emit('navigate', 4)
-    } else notice.value = action === 'review' ? '审核已记录，请查看模拟交易单。' : '已处理'
+    if (action === 'bind') dialog.value?.close()
+    notice.value = action === 'review' ? '审核已记录' : '已处理'
   } catch (e) {
     notice.value = String(e)
   } finally {
     busy.value = false
     await load()
-  }
-}
-async function download() {
-  try {
-    const r = await fetch(path + 'export?id=' + encodeURIComponent(selected.value), { cache: 'no-store' })
-    if (!r.ok) throw Error((await r.json()).message)
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(await r.blob())
-    a.download = 'ST-001-' + selected.value + '-' + Date.now() + '.csv'
-    a.click()
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000)
-  } catch (e) {
-    notice.value = String(e)
   }
 }
 </script>
@@ -261,22 +299,22 @@ async function download() {
     <header class="page-heading">
       <div>
         <h1>{{ titles[page] }}</h1>
-        <p>ST-001 · U 本位永续 · 日内趋势回调 · 仅模拟 · 北京时间</p>
+        <p>{{ market === 'coinm' ? '币本位永续 · USD 折算' : 'U 本位永续' }} · 模拟 · 北京时间</p>
       </div>
     </header>
-    <button v-if="notification && page !== 2" class="btn primary" role="status" @click="emit('navigate', 2)">
+    <button v-if="notification && page !== 1" class="btn primary" role="status" @click="emit('navigate', 1)">
       {{ notification }} · 前往审批
     </button>
     <p v-if="error || notice || busy" class="notice warning" role="status">
       {{ error || notice || '正在校时、读取行情并核对数据…' }}
     </p>
-    <section v-if="page !== 4 && batch" class="panel">
+    <section v-if="batch" class="panel">
       <div class="tools">
         <b
           >{{ batch.scanning ? '扫描开启' : '扫描暂停' }} · {{ batch.paused ? '暂停新增风险' : '允许生成计划' }}</b
         >
-        <button class="btn" @click="emit('navigate', 2)">待审批 {{ pending.length }}</button>
-        <button class="btn" @click="emit('navigate', 3)">
+        <button class="btn" @click="emit('navigate', 1)">待审批 {{ pending.length }}</button>
+        <button class="btn" @click="emit('navigate', 2)">
           模拟单 {{ batch.plans.filter((p) => ['OPEN', 'APPROVED'].includes(p.state)).length }}
         </button>
       </div>
@@ -294,82 +332,78 @@ async function download() {
       </div>
     </section>
     <fieldset :disabled="busy">
-      <section v-if="page === 1" class="panel">
-        <h2>趋势回调 · 多空双向</h2>
-        <div class="flow">
-          <div
-            v-for="item in ['4h 过滤反向趋势', '1h EMA20 / 50 定向', '15m 结构与 ATR 定位', '5m 触区后确认']"
-            :key="item"
-          >
-            {{ item }}
+      <dialog ref="dialog" class="panel config-dialog" @cancel.prevent="!busy && dialog?.close()">
+        <fieldset :disabled="busy">
+          <div class="tools">
+            <h2>配置入场策略</h2>
+            <button class="btn" @click="dialog?.close()">关闭</button>
           </div>
-        </div>
-        <p>
-          日线只记录背景。确认后按最近结构目标测算，预计净 R 至少为 2。等待最长 6 根，审批有效期 15
-          分钟，成交后按原止损或目标全平。
-        </p>
-        <p>
-          请先在市场行情的 U 本位页添加自选。启用时校验合约规格和各周期 250 根闭线。仅现货可用时请切换至现货策略。
-        </p>
-        <div class="tools">
-          <label
-            >合约<select v-model="symbol">
-              <option>BTCUSDT</option>
-              <option>ETHUSDT</option>
-            </select></label
-          >
-          <label>扫描延迟（秒）<input type="number" min="1" max="30" v-model.number="config.delay" /></label>
-          <label>截止开仓（时）<input type="number" min="1" max="24" v-model.number="config.cutoff" /></label>
-        </div>
-        <div class="tools">
-          <label>事件禁入开始（可选，北京时间）<input type="datetime-local" v-model="eventStart" /></label
-          ><label>禁入结束<input type="datetime-local" v-model="eventEnd" /></label>
-        </div>
-        <h2>模拟成本与风险</h2>
-        <p>
-          初始权益 1000 U，单笔 0.5%，组合 1%，日损 2%，每日最多 3 笔。固定成本大于零时覆盖两个费率项。1 基点 =
-          0.01%。
-        </p>
-        <div class="tools">
-          <label
-            >往返手续费及滑点（基点）<input type="number" v-model.number="config.cost" min="0" max="200"
-          /></label>
-          <label
-            >预计不利资金费（基点）<input type="number" min="0" max="200" v-model.number="config.funding"
-          /></label>
-          <label>固定往返成本（U / 单位）<input type="number" min="0" v-model.number="config.fixed" /></label>
-        </div>
-        <p v-if="current?.enabled">
-          已冻结参数 · 延迟 {{ current.config.delay }} 秒 · 截止 {{ current.config.cutoff }} 时 · 费率
-          {{ current.config.cost }} + {{ current.config.funding }} 基点 · 固定
-          {{ current.config.fixed }} U。表单更改仅用于新回测或下次启用。
-        </p>
-        <div class="tools">
-          <button
-            v-if="!current?.enabled"
-            class="btn primary"
-            @click="act('bind', { ...controls, symbol, enabled: true })"
-          >
-            校验并启用
-          </button>
-          <button v-else class="btn" @click="act('bind', { symbol, enabled: false })">停用并撤销未成交计划</button>
-          <button class="btn" @click="emit('navigate', 0)">策略监控</button>
-          <select v-model="sample" aria-label="回测数据来源">
-            <option value="">在线获取合约 K 线</option>
-            <option
-              v-for="r in batch?.reports.filter((r) => r.id !== 'live' && r.symbol === symbol)"
-              :key="r.id"
-              :value="r.id"
+          <p v-if="notice" role="status">{{ notice }}</p>
+          <div class="choices">
+            <button
+              v-for="[id, name, description] in strategies"
+              :key="id"
+              class="btn"
+              :class="{ primary: entry.strategy === id }"
+              :aria-pressed="entry.strategy === id"
+              @click="entry.strategy = id"
             >
-              本地样本 {{ time(r.start) }} 至 {{ time(r.end) }} · {{ r.id.slice(0, 6) }}
-            </option>
-          </select>
-          <select v-if="!sample" v-model="days" aria-label="回测范围">
-            <option v-for="n in [7, 30, 60]" :key="n" :value="n">近 {{ n }} 天</option>
-          </select>
-          <button class="btn" @click="act('replay', { ...controls, symbol, days, sample })">历史回测</button>
-        </div>
-      </section>
+              <b>{{ name }}</b><small>{{ description }}</small>
+            </button>
+          </div>
+          <div class="tools">
+            <label
+              >标的<select v-model="symbol">
+                <option v-for="k in symbols" :key="k">{{ k }}</option>
+              </select></label
+            >
+            <template v-if="['trend', 'macd', 'EMA-ENTRY-01'].includes(entry.strategy)">
+              <label>快线周期<input type="number" v-model.number="entry.fastPeriod" min="2" max="30" /></label>
+              <label>慢线周期<input type="number" v-model.number="entry.slowPeriod" min="3" max="60" /></label>
+              <label v-if="entry.strategy === 'macd'"
+                >信号周期<input type="number" v-model.number="entry.signalPeriod" min="2" max="20"
+              /></label>
+            </template>
+            <template v-if="entry.strategy === 'breakout'">
+              <label>前高周期<input type="number" v-model.number="entry.lookback" min="3" max="60" /></label>
+              <label>回踩期限（根）<input type="number" v-model.number="entry.retest" min="1" max="12" /></label>
+            </template>
+            <template v-if="entry.strategy !== 'ST-001'">
+              <label
+                >止损 %<input type="number" v-model.number="entry.stopPct" min=".2" max="10" step=".1"
+              /></label>
+              <label>目标 R<input type="number" v-model.number="entry.reward" min="1" max="5" step=".1" /></label>
+            </template>
+            <label>扫描延迟（秒）<input type="number" v-model.number="config.delay" min="1" max="30" /></label>
+            <label
+              >截止开仓（北京时间）<input type="number" v-model.number="config.cutoff" min="1" max="24"
+            /></label>
+            <label
+              >往返手续费与滑点（基点）<input type="number" v-model.number="config.cost" min="0" max="200"
+            /></label>
+            <label
+              >固定往返成本（每单位）<input type="number" v-model.number="config.fixed" min="0" max="10000"
+            /></label>
+            <label>事件禁入开始<input type="datetime-local" v-model="eventStart" /></label>
+            <label>事件禁入结束<input type="datetime-local" v-model="eventEnd" /></label>
+            <label
+              >预计资金费（基点）<input type="number" v-model.number="config.funding" min="0" max="200"
+            /></label>
+          </div>
+          <p>请先关注对应市场的标的。保存配置后开始监控，每个标的启用一个策略。</p>
+          <div class="tools">
+            <button
+              class="btn primary"
+              @click="act('bind', { ...controls, symbol, enabled: true, replace: !!current?.enabled })"
+            >
+              保存并启用
+            </button>
+            <button v-if="current?.enabled" class="btn" @click="act('bind', { symbol, enabled: false })">
+              停用策略
+            </button>
+          </div>
+        </fieldset>
+      </dialog>
       <template v-if="page === 0 && batch">
         <section class="panel">
           <div class="tools">
@@ -380,46 +414,44 @@ async function download() {
               {{ batch.paused ? '恢复新增风险' : '暂停新增风险' }}
             </button>
             <button class="btn" @click="act('scan')">检查到期任务</button
-            ><button class="btn primary" @click="emit('navigate', 1)">配置策略</button>
+            ><button class="btn primary" @click="configure()">配置策略</button>
           </div>
           <p>任一暂停开关都会撤销未成交计划，持仓退出仍继续跟踪。</p>
         </section>
-        <section v-for="(m, k) in batch.markets" :key="k" class="panel">
-          <p>最近报价 {{ m.price }}　{{ time(m.quoteAt) }}</p>
-          <h2>{{ k }} · {{ states[m.view.state] }} · {{ m.view.score }} / 10</h2>
-          <p>
-            {{ reason(m.view.reason) }}　距离 {{ fmt(m.view.distance) }}　剩余 {{ m.view.remaining ?? '—' }} 根
-          </p>
-          <p>
-            日线 {{ side(m.view.day) }}　4h {{ side(m.view.env) }}　1h {{ side(m.view.d) }}　量比
-            {{ fmt(m.view.volumeRatio) }}
-          </p>
-          <p v-if="m.view.zone">
-            区域 {{ fmt(m.view.zone.low) }} ～ {{ fmt(m.view.zone.high) }} · ATR {{ fmt(m.view.zone.atr) }} · 触区
-            {{ time(m.view.zone.touch) }}
-          </p>
-          <div class="tools">
-            <span v-for="(value, key) in m.view.parts" :key="key">{{ labels[key] }} {{ value ?? '待计算' }}</span>
-          </div>
-          <p v-for="(at, key) in m.view.times" :key="key">{{ key }} 最近闭线 {{ time(at) }}</p>
-        </section></template
-      >
-      <section v-if="page === 4" class="panel">
-        <div class="tools">
-          <select v-model="selected" @change="load" aria-label="选择批次">
-            <option v-for="r in batch?.reports" :key="r.id" :value="r.id">
-              {{ r.id === 'live' ? '实时模拟' : r.symbol + ' · 历史回测 ' + r.id.slice(0, 6) }} ·
-              {{ time(r.created) }}
-            </option>
-          </select>
-          <button class="btn primary" @click="download">导出复盘 CSV</button
-          ><button class="btn" @click="emit('navigate', 1)">新建回测</button>
-        </div>
-        <p>
-          历史回测假设下一根开盘入场，双触发按先止损。人工审批仅适用于实时模拟。导出包含信号证据、拦截原因、参数、审批和盈亏。
-        </p>
-      </section>
-      <section v-if="page >= 2 && batch" class="panel">
+        <section class="panel table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>标的</th>
+                <th>入场策略</th>
+                <th>状态</th>
+                <th>最新报价</th>
+                <th>监控结果</th>
+                <th>最近扫描</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(m, k) in batch.markets" :key="k">
+                <td>{{ k }}</td>
+                <td>{{ strategyName(m.config.strategy) }}</td>
+                <td>{{ m.enabled ? (m.error ? '异常' : states[m.view.state] || m.view.state) : '已停用' }}</td>
+                <td>
+                  {{ m.price }}<small>{{ time(m.quoteAt) }}</small>
+                </td>
+                <td>
+                  {{ m.error || reason(m.view.reason) }}
+                  <span v-if="m.view.score != null">· {{ m.view.score }} / 10</span>
+                </td>
+                <td>{{ time(m.lastSuccess) }}</td>
+                <td><button class="btn" @click="configure(k)">配置</button></td>
+              </tr>
+            </tbody>
+          </table>
+          <p v-if="!Object.keys(batch.markets).length">暂无策略。点击配置策略添加监控。</p>
+        </section>
+      </template>
+      <section v-if="page >= 1 && batch" class="panel">
         <div class="tools">
           <b>权益 {{ fmt(batch.equity) }} U</b><span>已实现 {{ fmt(+batch.cash - 1000) }} U</span
           ><span>已占风险 {{ fmt(batch.reserved) }} U</span><span>剩余预算 {{ fmt(batch.available) }} U</span
@@ -428,7 +460,10 @@ async function download() {
         </div>
         <p v-if="!items.length">暂无记录</p>
         <article v-for="p in items" :key="p.id">
-          <h2>{{ p.symbol }} · {{ side(p.d) }} · {{ states[p.state] }} · {{ p.evidence.score }} / 10</h2>
+          <h2>
+            {{ p.symbol }} · {{ strategyName(p.config?.strategy) }} · {{ side(p.d) }} · {{ states[p.state] }}
+            <span v-if="p.evidence.score != null">· {{ p.evidence.score }} / 10</span>
+          </h2>
           <p>{{ time(p.signal) }}　{{ reason(p.reason) }}　{{ p.uncertain ? '行情中断，持仓路径待核对' : '' }}</p>
           <p>
             入场 {{ fmt(p.min) }} ～ {{ fmt(p.max) }}　止损 {{ fmt(p.stop) }}　目标 {{ fmt(p.target) }}　数量
@@ -450,13 +485,13 @@ async function download() {
             </p>
           </details>
           <button
-            v-if="page === 2 && p.recheckable"
+            v-if="page === 1 && p.recheckable"
             class="btn"
             @click="act('review', { decision: 'recheck', planId: p.id, revision: p.revision })"
           >
             按原期限重新检查
           </button>
-          <div v-if="page === 2 && p.state === 'PENDING'" class="tools">
+          <div v-if="page === 1 && p.state === 'PENDING'" class="tools">
             <span
               >截止 {{ time(p.until) }} · 剩余
               {{ Math.max(0, Math.ceil((p.until - now - (batch.offset || 0)) / 1000)) }} 秒</span
@@ -477,7 +512,7 @@ async function download() {
           <div v-if="p.state === 'OPEN'" class="tools">
             <span>估值 {{ p.mark }}　浮盈亏 {{ fmt(p.floating) }} U</span
             ><button
-              v-if="page === 3"
+              v-if="page === 2"
               class="btn"
               :disabled="!!p.exitRequested"
               @click="act('exit', { planId: p.id, revision: p.revision })"
@@ -494,6 +529,44 @@ async function download() {
   </div>
 </template>
 <style scoped>
+.config-dialog {
+  width: min(980px, 94vw);
+  max-height: 88vh;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+.config-dialog::backdrop {
+  background: #142a2480;
+}
+.choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+}
+.choices button {
+  text-align: left;
+  display: block;
+  white-space: normal;
+  padding: 14px;
+}
+small {
+  display: block;
+  margin-top: 6px;
+}
+td,
+th {
+  text-align: left;
+  padding: 12px;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+tr {
+  border-bottom: 1px solid var(--line);
+}
+
 .contract,
 fieldset {
   display: grid;

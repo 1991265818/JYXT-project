@@ -4,7 +4,7 @@ const cell = (x) => {
   if (/^\s*[=+@-]/.test(v) && !/^[-+]?\d+(\.\d+)?$/.test(v)) v = "'" + v
   return '"' + v.replaceAll('"', '""') + '"'
 }
-export function exportRun(s) {
+export function exportRun(s, market = 'usdm') {
   const rows = (
     s.plans.length ? s.plans : Object.keys(s.markets).map((symbol) => ({ symbol, state: '无机会' }))
   ).map((p) => {
@@ -19,8 +19,8 @@ export function exportRun(s) {
       样本终点: date(s.end ?? m.end),
       初始权益: 1000,
       最大回撤比例: s.drawdown,
-      策略: 'ST-001 v1',
-      市场: 'usdm',
+      策略: config.strategy ?? 'ST-001',
+      市场: market,
       标的: p.symbol,
       来源: p.source ?? m.source,
       方向: v.d === 1 ? '多' : v.d === -1 ? '空' : '',

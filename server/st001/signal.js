@@ -1,3 +1,5 @@
+import { evaluate as evaluateEntry } from '../decision-v2/strategies.js'
+
 export const step = 300000
 export const periods = { '1d': 288 * step, '4h': 48 * step, '1h': 12 * step, '15m': 3 * step, '5m': step }
 export const boundary = (at, period) => Math.floor(at / period) * period
@@ -77,6 +79,41 @@ export function evaluate(m, at) {
   const frames = m.frames
   for (const [k, period] of Object.entries(periods)) {
     if (!(frames[k]?.n >= 250) || frames[k].end !== boundary(at, period)) throw Error(k + ' 数据不足或闭线未到齐')
+  }
+  if (m.config?.strategy && m.config.strategy !== 'ST-001') {
+    const hourly = frames['1h']
+    const state = (m.entryState ??= { n: 0 })
+    let triggered = false
+    for (const bar of hourly.rows) {
+      if (state.end != null && bar.end <= state.end) continue
+      const previous = { fast: state.fast, slow: state.slow }
+      state.fast = state.n ? state.fast + ((bar.c - state.fast) * 2) / (m.config.fastPeriod + 1) : bar.c
+      state.slow = state.n ? state.slow + ((bar.c - state.slow) * 2) / (m.config.slowPeriod + 1) : bar.c
+      state.n++
+      state.end = bar.end
+      state.bars = hourly.rows.filter((row) => row.end <= bar.end)
+      triggered = evaluateEntry(state, m.config, previous) && bar.end === at
+    }
+    const bar = hourly.rows.at(-1),
+      price = bar.c
+    const stop = price * (1 - m.config.stopPct / 100)
+    return (m.view = {
+      at,
+      d: 1,
+      env: 0,
+      day: frames['1d'].rows.at(-1).direction,
+      bar,
+      state: triggered ? 'TRIGGER' : 'WATCHING',
+      reason: state.condition,
+      strategy: m.config.strategy,
+      score: null,
+      parts: {},
+      times: Object.fromEntries(Object.entries(frames).map(([key, frame]) => [key, frame.end])),
+      min: price * 0.999,
+      max: price * 1.001,
+      stop,
+      target: price + (price - stop) * m.config.reward,
+    })
   }
   const f = frames['15m'],
     rows = frames['5m'].rows,

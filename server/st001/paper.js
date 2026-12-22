@@ -1,3 +1,4 @@
+import { parameters } from '../decision-v2/strategies.js'
 import Decimal from 'decimal.js'
 import { step, evaluate } from './signal.js'
 const D = Decimal.clone({ precision: 32 })
@@ -47,10 +48,30 @@ export function options(b) {
     if (!Number.isFinite(v) || v < 0 || v > max) throw Error('模拟参数无效')
   if (!Number.isInteger(cutoff) || cutoff < 1 || !Number.isInteger(delay) || delay < 1)
     throw Error('时段或延迟无效')
-  return { cost, funding, fixed, cutoff, delay, eventStart, eventEnd }
+  return {
+    cost,
+    funding,
+    fixed,
+    cutoff,
+    delay,
+    eventStart,
+    eventEnd,
+    ...(b.strategy && b.strategy !== 'ST-001' ? parameters(b) : { strategy: 'ST-001' }),
+  }
 }
 // Cost in basis points of entry notional, or an explicit unit cost for the fixed-cost experiment.
-const unit = (price, c) => (c.fixed ? D(c.fixed) : D(price).mul(D(c.cost).plus(c.funding)).div(10000))
+// Inverse settlement converted to quote currency at the valuation/exit price.
+const movement = (entry, exit, direction, spec) =>
+  D(exit)
+    .minus(entry)
+    .mul(direction)
+    .mul(spec.contractSize ? D(spec.contractSize).div(entry) : 1)
+const unit = (price, c, spec) =>
+  c.fixed
+    ? D(c.fixed)
+    : D(spec.contractSize ?? price)
+        .mul(D(c.cost).plus(c.funding))
+        .div(10000)
 export function budget(v, spec, config, equity, available = Infinity) {
   const { d } = v
   const round = (x, mode) => D(x).toNearest(spec.tick, mode)
@@ -59,9 +80,9 @@ export function budget(v, spec, config, equity, available = Infinity) {
   const stop = round(v.stop, d === 1 ? D.ROUND_FLOOR : D.ROUND_CEIL),
     target = round(v.target, d === 1 ? D.ROUND_FLOOR : D.ROUND_CEIL)
   const entry = d === 1 ? max : min,
-    fee = unit(entry, config)
-  const loss = entry.minus(stop).mul(d).plus(fee),
-    gain = target.minus(entry).mul(d).minus(fee)
+    fee = unit(entry, config, spec)
+  const loss = movement(entry, stop, d, spec).neg().plus(fee),
+    gain = movement(entry, target, d, spec).minus(fee)
   if (min.gt(max) || entry.minus(stop).mul(d).lte(0) || stop.lte(0) || target.lte(0)) throw Error('INVALID_RANGE')
   const riskBudget = D.min(D(equity).mul('.005'), available)
   const qty = D.max(0, D.min(riskBudget.div(loss), spec.maximum))
@@ -69,11 +90,12 @@ export function budget(v, spec, config, equity, available = Infinity) {
     .floor()
     .mul(spec.step)
   const ratio = gain.div(loss)
-  const blocked = ratio.lt(2)
-    ? 'NET_R_BELOW_2'
-    : qty.lt(spec.minQty) || qty.mul(min).lt(spec.minimum) || !qty.gt(0)
-      ? 'RISK_BUDGET'
-      : ''
+  const blocked =
+    ratio.lte(0) || ((!config.strategy || config.strategy === 'ST-001') && ratio.lt(2))
+      ? 'NET_R_BELOW_2'
+      : qty.lt(spec.minQty) || qty.mul(spec.contractSize ?? min).lt(spec.minimum) || !qty.gt(0)
+        ? 'RISK_BUDGET'
+        : ''
   return {
     min: String(min),
     max: String(max),
@@ -95,7 +117,7 @@ export function summary(s) {
     if (open(p)) {
       const mark = D(p.mark)
       equity = equity.plus(p.floating)
-      reserved = reserved.plus(D.max(0, mark.minus(p.stop).mul(p.d)).mul(p.qty))
+      reserved = reserved.plus(D.max(0, movement(mark, p.stop, p.d, p.spec).neg()).mul(p.qty))
     } else if (p.state === 'APPROVED') reserved = reserved.plus(p.risk)
   }
   const daily = D(s.start)
@@ -154,7 +176,7 @@ export function expire(s, at, reason, symbol) {
 }
 export function opportunity(s, k, v, at, missed = false) {
   const m = s.markets[k],
-    id = ['ST-001', 'v1', k, v.at, v.d].join('/')
+    id = [m.config.strategy ?? 'ST-001', 'v1', k, v.at, v.d].join('/')
   if (s.plans.some((p) => p.id === id)) return
   const p = {
     id,
@@ -175,7 +197,7 @@ export function opportunity(s, k, v, at, missed = false) {
     try {
       Object.assign(p, budget(v, p.spec, p.config, b.equity, b.available))
       v.parts.netR = D(p.netR).gte(2) ? 1 : 0
-      v.score += v.parts.netR
+      if (v.score != null) v.score += v.parts.netR
       p.evidence.score = v.score
       p.evidence.parts.netR = v.parts.netR
       reason = p.blocked || policy(s, p, at)
@@ -199,9 +221,8 @@ export function onClose(s, k, t, now, missed) {
   for (const p of s.plans.filter((p) => p.symbol === k && waiting(p))) {
     const b = v.bar
     if (
-      v.d !== p.d ||
-      v.env === -p.d ||
-      !v.structure ||
+      ((!p.config.strategy || p.config.strategy === 'ST-001') &&
+        (v.d !== p.d || v.env === -p.d || !v.structure)) ||
       (p.d === 1
         ? b.l <= +p.stop || b.h >= +p.target || b.h > +p.max
         : b.h >= +p.stop || b.l <= +p.target || b.l < +p.min)
@@ -213,7 +234,7 @@ export function onClose(s, k, t, now, missed) {
 function close(s, p, price, at, reason) {
   p.exit = String(price)
   p.closedAt = at
-  p.pnl = String(D(price).minus(p.entry).mul(p.d).mul(p.qty).minus(p.cost))
+  p.pnl = String(movement(p.entry, price, p.d, p.spec).mul(p.qty).minus(p.cost))
   p.actualR = String(D(p.pnl).div(p.risk))
   s.cash = String(D(s.cash).plus(p.pnl))
   p.balance = s.cash
@@ -256,12 +277,12 @@ export function quote(s, k, price, at, bar = null) {
       }
       p.entry = String(price)
       p.openedAt = at
-      p.cost = String(unit(price, p.config).mul(p.qty))
+      p.cost = String(unit(price, p.config, p.spec).mul(p.qty))
       s.count++
       set(s, p, 'OPEN', at, '模拟入场')
     }
     p.mark = String(bar?.c ?? price)
-    p.floating = String(D(p.mark).minus(p.entry).mul(d).mul(p.qty).minus(p.cost))
+    p.floating = String(movement(p.entry, p.mark, d, p.spec).mul(p.qty).minus(p.cost))
     if (d * (+price - p.stop) <= 0) close(s, p, price, at, 'STOP_GAP')
     else if (d * (+price - p.target) >= 0) close(s, p, p.target, at, 'TARGET')
     else if (p.exitRequested && at > p.exitRequested) close(s, p, price, at, 'MANUAL_EXIT')

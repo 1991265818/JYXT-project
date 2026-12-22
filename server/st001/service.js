@@ -9,9 +9,8 @@ import { exportRun } from './csv.js'
 
 const base = '/api/system/decision/st001/'
 const routes = ['status', 'bind', 'pause', 'scan', 'review', 'exit', 'replay', 'export']
-const source = 'https://fapi.binance.com'
 const active = (p) => ['PENDING', 'APPROVED', 'OPEN'].includes(p.state) || recheckable(p)
-function market(config, spec, at) {
+function market(config, spec, at, source) {
   return { config, spec, frames: {}, source, bound: at, enabled: true }
 }
 export function lazyContract(options) {
@@ -19,12 +18,24 @@ export function lazyContract(options) {
   const get = () => (api ??= createContract(options))
   if (existsSync(options.file)) get()
   return {
-    handlers: routes.map((path) => [base + path, (request) => get().handle(path, request)]),
+    handlers: routes.map((path) => [
+      base + (options.marketType === 'coinm' ? 'coinm/' : '') + path,
+      (request) => get().handle(path, request),
+    ]),
     close: () => api?.close(),
   }
 }
 
-export function createContract({ file, watch, read, wall = Date.now, interval = 1000 }) {
+export function createContract({
+  file,
+  watch,
+  read,
+  wall = Date.now,
+  interval = 1000,
+  marketType = 'usdm',
+  allowed = symbols,
+  source = 'https://fapi.binance.com',
+}) {
   mkdirSync(dirname(file), { recursive: true })
   const db = new DatabaseSync(file),
     owner = randomUUID()
@@ -74,15 +85,13 @@ export function createContract({ file, watch, read, wall = Date.now, interval = 
     if (!db.prepare('SELECT 1 FROM lease WHERE owner=? AND epoch=? AND until>?').get(owner, epoch, wall()))
       throw Error('扫描租约已失效')
   }
-  const check = db.prepare(
-    "SELECT body FROM bars WHERE source=? AND market='usdm' AND symbol=? AND period=? AND t=?",
-  )
-  const put = db.prepare("INSERT OR IGNORE INTO bars VALUES(?,'usdm',?,?,?,?)")
+  const check = db.prepare('SELECT body FROM bars WHERE source=? AND market=? AND symbol=? AND period=? AND t=?')
+  const put = db.prepare('INSERT OR IGNORE INTO bars VALUES(?,?,?,?,?,?)')
   function cache(k, pack) {
     for (const [period, list] of Object.entries(pack))
       for (const b of list) {
         const body = JSON.stringify(b),
-          args = [source, k, period, b.t]
+          args = [source, marketType, k, period, b.t]
         const old = check.get(...args)
         if (old && old.body !== body) throw Error(period + ' K 线冲突 ' + b.t)
         if (!old) put.run(...args, body)
@@ -132,7 +141,7 @@ export function createContract({ file, watch, read, wall = Date.now, interval = 
   }
   async function scan() {
     const initial = get(),
-      keys = symbols.filter(
+      keys = allowed.filter(
         (k) => initial.markets[k]?.enabled || initial.plans.some((p) => p.symbol === k && active(p)),
       )
     if (!keys.length) return false
@@ -293,10 +302,10 @@ export function createContract({ file, watch, read, wall = Date.now, interval = 
     let binding, history, pack, q, spec
     if (path === 'scan') await tick()
     if (path === 'bind' || path === 'replay') {
-      if (!symbols.includes(k)) throw Error('标的不在白名单')
+      if (!allowed.includes(k)) throw Error('标的不在白名单')
       if (path === 'replay' || b.enabled === true) {
         const config = options(b)
-        if (path === 'bind' && !watch().includes(k)) throw Error('请先加入 U 本位自选')
+        if (path === 'bind' && !watch().includes(k)) throw Error('请先加入对应市场自选')
         const previous = path === 'replay' && b.sample ? get(b.sample) : null
         if (b.sample && (!previous || previous.mode !== '历史' || !previous.markets[k]))
           throw Error('样本与标的不匹配')
@@ -307,13 +316,13 @@ export function createContract({ file, watch, read, wall = Date.now, interval = 
         if (!previous && (![0, 7, 30, 60].includes(days) || (path === 'replay' && !days)))
           throw Error('回放时间范围无效')
         const from = previous?.from ?? end - days * 86400000
-        binding = market(config, spec, at)
+        binding = market(config, spec, at, source)
         const local = async (kind, symbol, period, start, until) => {
           const rows = db
             .prepare(
-              "SELECT body FROM bars WHERE source=? AND market='usdm' AND symbol=? AND period=? AND t>=? AND t<? ORDER BY t",
+              'SELECT body FROM bars WHERE source=? AND market=? AND symbol=? AND period=? AND t>=? AND t<? ORDER BY t',
             )
-            .all(source, symbol, period, start, until)
+            .all(source, marketType, symbol, period, start, until)
           return rows.map((row) => {
             const bar = JSON.parse(row.body)
             return [bar.t, bar.o, bar.h, bar.l, bar.c, bar.v, bar.t + periods[period] - 1]
@@ -356,8 +365,13 @@ export function createContract({ file, watch, read, wall = Date.now, interval = 
       if (pack && !history?.sample) cache(k, pack)
       if (path === 'bind') {
         if (binding) {
-          if (!watch().includes(k) || m?.enabled || s.plans.some((p) => p.symbol === k && active(p)))
+          if (
+            !watch().includes(k) ||
+            (m?.enabled && !b.replace) ||
+            s.plans.some((p) => p.symbol === k && p.state === 'OPEN')
+          )
             throw Error('检查自选、已有绑定或持仓')
+          expire(s, at, 'CONFIG_CHANGED', k)
           binding.bound = at
           s.markets[k] = binding
         } else if (m) {
@@ -413,7 +427,7 @@ export function createContract({ file, watch, read, wall = Date.now, interval = 
         const s = get(new URL(req.url).searchParams.get('id') || 'live')
         if (!s) throw Error('批次不存在')
         if (path === 'export')
-          return new Response(exportRun(s), {
+          return new Response(exportRun(s, marketType), {
             headers: { 'content-type': 'text/csv;charset=utf-8', 'cache-control': 'no-store' },
           })
         for (const p of s.plans) p.recheckable = recheckable(p)

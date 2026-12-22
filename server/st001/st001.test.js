@@ -345,3 +345,36 @@ test('历史批次离线重复回放沿用相同的合约 K 线、预热和规�
   assert.notEqual(a.id, b.id)
   assert.deepEqual(a.markets[k].view, b.markets[k].view)
 })
+
+test('币本位使用张数预算与反向合约 USD 折算盈亏', () => {
+  const s = run()
+  const inverse = { ...spec, step: '1', minQty: '1', contractSize: 100 }
+  s.markets[k] = { spec: inverse, config: options({ cost: 0 }), source: 'mock' }
+  opportunity(s, k, structuredClone(signal), t)
+  const p = s.plans[0]
+  assert.equal(p.qty, '5')
+  assert.equal(p.risk, '5')
+  quote(s, k, 50000, t + 1)
+  approve(s, p, t + 2)
+  quote(s, k, 50000, t + 3)
+  quote(s, k, 51250, t + 4)
+  assert.equal(p.pnl, '12.5')
+})
+
+test('小时 EMA 策略生成待审批计划，未批准不成交', async () => {
+  const s = run(),
+    config = options({ strategy: 'EMA-ENTRY-01', cost: 0 })
+  const end = boundary(t, periods['1h']),
+    start = end - periods['1h']
+  s.markets[k] = { frames: {}, spec, config, source: 'mock' }
+  const read = async (kind, symbol, period, from, to, n) =>
+    bars(period, from, n).map((row) =>
+      period === '1h' && row[0] === start ? [row[0], '100', '101', '99', '101', '3', row[6]] : row,
+    )
+  const pack = await load(read, k, s.markets[k], start, end)
+  processBars(s, k, pack, start, end, end + 3000)
+  assert.equal(s.plans.length, 1)
+  assert.equal(s.plans[0].state, 'PENDING')
+  quote(s, k, 101, end + 5000)
+  assert.equal(s.plans[0].state, 'PENDING')
+})
