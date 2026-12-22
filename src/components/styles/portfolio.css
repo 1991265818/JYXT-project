@@ -1,0 +1,100 @@
+.ledger-tab-header {
+  min-height: 54px;
+  padding-block: 0;
+  border-bottom: 1px solid var(--line);
+}
+.ledger-tab-header .status {
+  white-space: nowrap;
+}
+.ledger-tabs {
+  display: flex;
+  align-self: stretch;
+  gap: clamp(8px, 2vw, 22px);
+}
+.ledger-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  padding: 0 4px;
+  color: var(--muted);
+  font: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ledger-tabs button[aria-selected='true'] {
+  border-bottom-color: var(--green);
+  color: var(--green);
+}
+.ledger-tabs button:focus-visible {
+  outline-offset: -3px;
+}
+.ledger-tabs svg {
+  width: 16px;
+  height: 16px;
+}
+@media (max-width: 400px) {
+  .ledger-tab-header {
+    gap: 6px;
+  }
+  .ledger-tabs button {
+    font-size: 14px;
+  }
+  .ledger-tabs svg {
+    display: none;
+  }
+}
+.section-title, .ledger-heading { display: flex; align-items: center; }
+.section-title { gap: 9px; }
+.title-icon { color: #456555; display: grid; place-items: center; }
+.count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 21px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  color: #56675b;
+  background: #eff3ed;
+  font-size: 12px;
+  font-weight: 650;
+}
+.status i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.monitor-source {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  color: #3f5c4f;
+  background: #edf2eb;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.monitor-records { container-type: inline-size; }
+.monitor-table { table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+.monitor-table thead { position: sticky; top: 0; z-index: 1; }
+.monitor-table :is(th, td) { padding: 8px 10px; white-space: normal; overflow-wrap: anywhere; }
+.monitor-table :is(th, td):first-child { padding-inline-start: 16px; }
+.monitor-table :is(th, td):last-child { padding-inline-end: 16px; }
+@container (max-width: 850px) {
+  :is(.position-record-table,.closed-monitor-table),
+  :is(.position-record-table,.closed-monitor-table) tbody { display: block; }
+  :is(.position-record-table,.closed-monitor-table) thead { display: none; }
+  :is(.position-record-table,.closed-monitor-table) tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0,1fr));
+    gap: 8px 10px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  :is(.position-record-table,.closed-monitor-table) td:nth-child(n) { padding: 0; border: 0; text-align: left; }
+  :is(.position-record-table,.closed-monitor-table) td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--muted);
+    font-size: 11px;
+  }
+}
