@@ -7,6 +7,7 @@ import { dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { sourceConfig } from '../public-market.js'
 import {
+  approvalWait,
   balance,
   cancel,
   closeBar,
@@ -35,31 +36,39 @@ export function spotReader(env, transport, direct) {
       if (startTime) url.searchParams.set('startTime', String(startTime))
     }
     if (kind === 'quote') url.searchParams.set('limit', '1')
-    const r = await (c.mode === 'direct' ? direct : transport).fetch(url, {
-      redirect: 'error',
-      signal: AbortSignal.timeout(8000),
-    })
-    if (!r.ok) {
-      const error = Error('币安现货 HTTP ' + r.status)
-      error.retry = Number(r.headers.get('retry-after')) * 1000
-      throw error
+    try {
+      const r = await (c.mode === 'direct' ? direct : transport).fetch(url, {
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000),
+      })
+      if (!r.ok) {
+        const error = Error('币安现货 HTTP ' + r.status)
+        error.retry = Number(r.headers.get('retry-after')) * 1000
+        throw error
+      }
+      const data = await r.json()
+      if (kind === 'bars') return { source: c.rest, rows: data }
+      if (kind === 'quote') return { source: c.rest, price: data[0]?.price, time: data[0]?.time }
+      const item = data.symbols?.find(
+        (x) => x.symbol === symbol && x.status === 'TRADING' && x.isSpotTradingAllowed,
+      )
+      const filter = (name) => item?.filters.find((f) => f.filterType === name)
+      const spec = {
+        minQty: filter('LOT_SIZE')?.minQty,
+        maximum: filter('LOT_SIZE')?.maxQty,
+        step: filter('LOT_SIZE')?.stepSize,
+        tick: filter('PRICE_FILTER')?.tickSize,
+        minimum: (filter('NOTIONAL') ?? filter('MIN_NOTIONAL'))?.minNotional,
+      }
+      if (!Object.values(spec).every((x) => Number(x) > 0 && Number.isFinite(+x))) throw Error('缺少现货规格')
+      return spec
+    } catch (e) {
+      if (e.name === 'TimeoutError' || /timeout|timed out/i.test(e.message)) {
+        const item = kind === 'bars' ? interval + ' K 线' : kind === 'quote' ? '成交报价' : '交易规则'
+        throw Error(symbol + ' ' + item + '请求超时（8 秒）')
+      }
+      throw e
     }
-    const data = await r.json()
-    if (kind === 'bars') return { source: c.rest, rows: data }
-    if (kind === 'quote') return { source: c.rest, price: data[0]?.price, time: data[0]?.time }
-    const item = data.symbols?.find(
-      (x) => x.symbol === symbol && x.status === 'TRADING' && x.isSpotTradingAllowed,
-    )
-    const filter = (name) => item?.filters.find((f) => f.filterType === name)
-    const spec = {
-      minQty: filter('LOT_SIZE')?.minQty,
-      maximum: filter('LOT_SIZE')?.maxQty,
-      step: filter('LOT_SIZE')?.stepSize,
-      tick: filter('PRICE_FILTER')?.tickSize,
-      minimum: (filter('NOTIONAL') ?? filter('MIN_NOTIONAL'))?.minNotional,
-    }
-    if (!Object.values(spec).every((x) => Number(x) > 0 && Number.isFinite(+x))) throw Error('缺少现货规格')
-    return spec
   }
 }
 function fresh(q, at) {
@@ -192,9 +201,12 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
   })
   let stopped = false,
     busy = false
-  async function higher(k, source, at) {
+  async function higher(k, source, at, previous) {
     const [days, four] = await Promise.all(
       ['1d', '4h'].map(async (interval) => {
+        const cached = interval === '1d' ? previous?.days : previous?.four
+        const period = durations[interval]
+        if (cached?.at(-1)?.t + period === Math.floor(at / period) * period) return cached
         const data = await read(asset(k), 'bars', undefined, interval)
         const ms = durations[interval],
           bars = validate(data.rows, at, ms)
@@ -248,7 +260,7 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
               if (data.source !== m.source) throw Error('来源变化，请重新绑定')
               const rows = m.bars.slice(-30).map((b) => [b.t, b.o, b.h, b.l, b.c, b.v, b.t + period - 1])
               packet.bars = validate([...rows, ...data.rows], now(), period).slice(30)
-              if (m.spec.multi) packet.higher = await higher(k, m.source, now())
+              if (m.spec.multi) packet.higher = await higher(k, m.source, now(), m.higher)
               packet.spec = spec
               if (!packet.bars.length) throw Error('缺少最新闭线 ' + m.end)
             } catch (e) {
@@ -257,8 +269,15 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
               packet.retry = Math.max(packet.retry || 0, e.retry || 0)
             }
           }
+          return packet
+        }),
+      )
+      // Fetch quotes after slower candle requests so all bindings see the same fresh trade.
+      await Promise.all(
+        packets.map(async (packet) => {
+          if (packet.idle) return
           try {
-            packet.q = await shared(asset(k), 'quote')
+            packet.q = await shared(asset(packet.k), 'quote')
           } catch (e) {
             packet.bars = undefined
             packet.error = e.message
@@ -324,7 +343,18 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
                 !unsafe &&
                 bar.t >= m.bound - period &&
                 at - Math.max(s.heartbeat || 0, m.bound) < 15000
-              if (!allow || at >= bar.t + period + 900000) m.missed = bar.t + period
+              if (!allow || at >= bar.t + period + 900000) {
+                m.missed = bar.t + period
+                m.missedReason =
+                  m.error ||
+                  (unsafe
+                    ? '持仓行情中断'
+                    : at >= m.missed + 900000
+                      ? '补线时已过 15 分钟有效期'
+                      : bar.t + period < m.bound
+                        ? '启用前的历史收盘'
+                        : '扫描心跳间隔达到 15 秒')
+              }
               closeBar(s, k, bar, at, allow)
             }
           }
@@ -507,7 +537,10 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
           const s = get(id)
           if (!s) throw Error('批次不存在')
           if (id === 'live') {
-            expire(s, now())
+            const at = now()
+            expire(s, at)
+            for (const p of s.plans)
+              if (p.status === '待审') p.approvalWait = approvalWait(p, s.markets[p.symbol], at)
             s.versions = db
               .prepare('SELECT version,at,body FROM strategy_versions ORDER BY version DESC')
               .all()

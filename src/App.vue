@@ -377,7 +377,7 @@ onUnmounted(() => {
           <button class="btn" :class="{primary:decisionMarket==='usdm'}" :aria-pressed="decisionMarket==='usdm'" @click="decisionMarket='usdm'">U 本位</button>
           <button class="btn" :class="{primary:decisionMarket==='coinm'}" :aria-pressed="decisionMarket==='coinm'" @click="decisionMarket='coinm'">币本位</button>
         </div>
-        <SimulationDesk v-if="active.startsWith('decision') && decisionMarket==='spot'" :page="decisionPages.findIndex(id=>id===active)" :initial="strategySymbol" @consumed="strategySymbol=''" />
+        <SimulationDesk @plans="active='decision-plans'" v-if="active.startsWith('decision') && decisionMarket==='spot'" :page="decisionPages.findIndex(id=>id===active)" :initial="strategySymbol" @consumed="strategySymbol=''" />
         <ContractDesk :key="decisionMarket" :market="decisionMarket" v-else-if="active.startsWith('decision')" :page="decisionPages.findIndex(id=>id===active)" @navigate="active=decisionPages[$event]" :initial="strategySymbol" @consumed="strategySymbol=''" />
         <template v-if="active === 'prices'"><PublicMarket @strategy="(symbol,market)=>{strategySymbol=symbol;decisionMarket=market; active='decision-monitor';expandedGroups=['交易决策']}" /></template>
         <AlphaPerpetuals v-if="active === 'alpha-perpetuals'" />

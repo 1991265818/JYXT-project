@@ -7,6 +7,7 @@ type Params = typeof defaults
 const params = ref({ ...defaults })
 const nameOf = (key?: string) => strategies.find((t) => t[0] === (key || 'EMA-ENTRY-01'))?.[1]
 type Plan = {
+  approvalWait?: string
   d?: number
   reviewNote?: string
   strategyName?: string
@@ -57,6 +58,8 @@ type Market = {
   condition?: string
   base?: { long: number; short: number; neutral: number }
   missed?: number
+  missedReason?: string
+  retryAt?: number
   enabled: boolean
   source: string
   price: string
@@ -104,7 +107,7 @@ type Run = {
   curve: { equity: string; account: string; at: number }[]
 }
 const props = defineProps<{ initial: string; page: number }>()
-const emit = defineEmits<{ consumed: [] }>()
+const emit = defineEmits<{ consumed: []; plans: [] }>()
 const tabs = ['策略监控', '交易计划与审批', '模拟交易单']
 const dialog = ref<HTMLDialogElement>()
 const symbol = ref(props.initial || 'BTCUSDT')
@@ -127,6 +130,37 @@ const time = (t: number) =>
   t ? new Date(t).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) : '—'
 const fmt = (n: string | number, d = 4) =>
   n == null ? '—' : Number(n).toLocaleString('zh-CN', { maximumFractionDigits: d })
+const ordered = computed(
+  () =>
+    live.value?.plans
+      .slice()
+      .reverse()
+      .sort((a, b) => Number(b.status === '待审') - Number(a.status === '待审')) ?? [],
+)
+const latest = computed(() => ordered.value[0])
+const history = (p: Plan) => live.value?.events.filter((e) => e.id === p.id) ?? []
+const marketError = (message: string) => (/timeout|timed out/i.test(message) ? '行情请求超时' : message)
+function explanation(p: Plan) {
+  if (p.status === '待审') return p.approvalWait || '可以审批。批准后还会用下一笔新报价复核。'
+  if (p.status === '已预留') return '已批准，等待下一笔有效报价，尚未成交。'
+  if (p.status !== '失效') return marketError(p.reason)
+  const stage = p.approvedAt ? '批准后、成交前' : '审批前'
+  const raw = p.reason.match(/^价格越界 ([0-9.]+)/)?.[1]
+  if (!raw) return stage + '失效，未成交。原因是' + marketError(p.reason) + '。'
+  const gap =
+    Number(raw) < Number(p.min)
+      ? '低于下限 ' + fmt(Number(p.min) - Number(raw), 8)
+      : Number(raw) > Number(p.max)
+        ? '高于上限 ' + fmt(Number(raw) - Number(p.max), 8)
+        : '触及退出条件或计入滑点后不符合入场要求'
+  return stage + '失效，未成交。报价 ' + fmt(raw, 8) + '，' + gap + '，系统已取消这笔计划。'
+}
+function nextClose(m: Market) {
+  const ms = ({ '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 } as Record<string, number>)[
+    m.spec?.interval ?? '1h'
+  ]
+  return m.end + ms
+}
 async function api(path: string, body?: object) {
   const r = await fetch(
     '/api/system/decision/v2/' + path,
@@ -264,6 +298,16 @@ onUnmounted(() => clearInterval(timer))
     </header>
     <p v-if="error || message" role="status" class="notice warning">{{ error || message }}</p>
     <fieldset :disabled="busy">
+      <div class="tools notice" v-if="page !== 1 && latest" role="status" aria-live="polite">
+        <b
+          >{{ pending.length ? pending.length + ' 条待审' : '最近计划' }} · {{ ticker(latest.symbol) }} ·
+          {{ latest.strategyName }} · {{ latest.status }}</b
+        >
+        <span>{{ explanation(latest) }}</span>
+        <button class="btn primary" @click="emit('plans')">
+          {{ pending.length ? '前往审批' : '查看详情' }}
+        </button>
+      </div>
       <template v-if="page === 0">
         <section class="panel">
           <div class="tools">
@@ -272,7 +316,7 @@ onUnmounted(() => clearInterval(timer))
             <button class="btn primary" @click="configure()">添加策略</button>
           </div>
           <p>
-            同一标的可添加不同策略，突破回踩可按周期分别添加。首次启用只预热，信号通过风控后进入交易计划，等待人工审批。
+            首次启用只预热。每个周期收盘后判断一次入场，刷新报价不会重复生成信号。漏扫时只补算指标，不追补旧计划。
           </p>
           <div class="table-scroll">
             <table>
@@ -299,11 +343,19 @@ onUnmounted(() => clearInterval(timer))
                     <p>{{ time(m.quoteAt) }}</p>
                   </td>
                   <td>
-                    {{ m.error || m.condition || '等待下一根收盘' }}
+                    <p v-if="m.error" class="warn">
+                      {{ marketError(m.error) }} · 暂停新增，{{
+                        m.retryAt && m.retryAt > now ? '下次重试 ' + time(m.retryAt) : '等待重试'
+                      }}
+                    </p>
+                    {{ m.error ? '上次判断 · ' : '' }}{{ m.condition || '等待下一根收盘' }}
                     <p v-if="m.uncertain">持仓期间行情中断，暂停新增。</p>
-                    <p v-if="m.missed">漏扫 {{ time(m.missed) }}</p>
+                    <p v-if="m.missed">上次漏扫 {{ time(m.missed) }} {{ m.missedReason }}</p>
                   </td>
-                  <td>{{ time(m.end) }}</td>
+                  <td>
+                    {{ time(m.end) }}
+                    <p>{{ nextClose(m) <= now ? '等待补线' : '下次收盘' }} {{ time(nextClose(m)) }}</p>
+                  </td>
                   <td>
                     <button class="btn" @click="configure(k)">查看配置</button>
                     <button
@@ -390,18 +442,53 @@ onUnmounted(() => clearInterval(timer))
         </dialog></template
       >
       <section v-if="page === 1" class="panel">
-        <h2>待审批 {{ pending.length }} · 批准后按下一笔有效报价模拟入场</h2>
-        <p v-if="!live?.plans.length">暂无计划。</p>
-        <article v-for="p in live?.plans.slice().reverse()" :key="p.id">
+        <h2>待审批 {{ pending.length }} · 共 {{ live?.plans.length ?? 0 }} 条计划</h2>
+        <p>收盘后最多保留 15 分钟。报价越界、计入滑点后无法入场或行情中断都可能提前失效。失效后不再成交。</p>
+        <p v-if="!ordered.length">暂无计划。请在策略监控查看下一次收盘和等待原因。</p>
+        <article v-for="p in ordered" :key="p.id">
           <b
-            >{{ ticker(p.symbol) }} · {{ p.d === -1 ? '模拟空' : '多' }} · {{ p.strategyName || 'EMA 上穿' }}
-            {{ p.interval }} · v{{ p.version || 1 }}　{{ p.status }}</b
-          >　{{ time(p.end) }}　{{ p.reason }}
-          <p>{{ p.evidence }} · {{ p.reviewNote || '' }} 截止 {{ time(p.until) }}</p>
+            >{{ ticker(p.symbol) }} · {{ p.d === -1 ? '模拟做空' : '模拟做多' }} ·
+            {{ p.strategyName || 'EMA 上穿' }} · {{ p.interval || '1h' }} · {{ p.status }}</b
+          >
+          <p class="outcome" :class="{ warn: p.status === '失效' }">{{ explanation(p) }}</p>
           <p>
-            区间 {{ p.min }}～{{ p.max }}　数量 {{ p.qty || '—' }}　止损 {{ p.stop }}　目标
-            {{ p.target }}　风险 {{ fmt(p.risk) }} U　净 R {{ fmt(p.netR) }}
+            信号收盘 {{ time(p.end) }}　最晚入场 {{ time(p.until) }}
+            <span v-if="p.status === '失效' && history(p).length"
+              >　记录失效 {{ time(history(p).at(-1)!.at) }}</span
+            >
           </p>
+          <p>
+            触发条件 · {{ p.evidence || '未记录' }}。{{
+              p.d === -1 ? '预期价格下跌，模拟卖出后低价买回获利。' : '预期价格上涨，模拟买入后高价卖出获利。'
+            }}
+          </p>
+          <div class="terms">
+            <div>
+              允许入场价（USDT）<b>{{ p.min }} ～ {{ p.max }}</b>
+            </div>
+            <div>
+              计划数量<b>{{ p.qty || '—' }} {{ ticker(p.symbol).replace(/USDT$/, '') }}</b>
+            </div>
+            <div>
+              止损价 / 目标价<b>{{ p.stop }} / {{ p.target }}</b>
+            </div>
+            <div>
+              预计止损 / 目标净利（USDT）<b
+                >{{ fmt(p.risk) }} / {{ p.netR ? fmt(Number(p.risk) * Number(p.netR), 2) : '—' }}</b
+              >
+            </div>
+          </div>
+          <p v-if="p.netR">
+            净盈亏比 {{ fmt(p.netR) }}，即每承担 1 USDT 预计风险，达到目标时预计净赚
+            {{ fmt(p.netR, 2) }} USDT。实际成交可能有偏差。
+          </p>
+          <details>
+            <summary>查看审批记录 · 策略参数版本 {{ p.version || 1 }}</summary>
+            <p v-for="(e, i) in history(p)" :key="i">
+              {{ time(e.at) }} · {{ e.status }} {{ marketError(e.reason) }}
+            </p>
+            <p v-if="p.reviewNote">审批备注 · {{ p.reviewNote }}</p>
+          </details>
           <div v-if="p.status === '待审'" class="tools">
             <input
               v-model="notes[p.id]"
@@ -414,7 +501,7 @@ onUnmounted(() => clearInterval(timer))
               v-for="d in ['approve', 'reject']"
               :key="d"
               class="btn"
-              :disabled="now >= p.until || !!error"
+              :disabled="now >= p.until || !!error || (d === 'approve' && !!p.approvalWait)"
               @click="
                 act('review', {
                   decision: d,
@@ -565,6 +652,36 @@ onUnmounted(() => clearInterval(timer))
   </div>
 </template>
 <style scoped>
+.terms {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 14px;
+  background: #f4f8f6;
+  border-radius: 10px;
+  padding: 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.terms b {
+  display: block;
+  color: var(--ink);
+  font-size: 16px;
+  margin-top: 6px;
+}
+.outcome {
+  color: var(--green);
+  font-size: 15px;
+  font-weight: 600;
+}
+.warn {
+  color: #9e441c;
+}
+summary {
+  cursor: pointer;
+  font-size: 14px;
+  color: var(--green);
+}
+
 .sim,
 fieldset {
   display: grid;

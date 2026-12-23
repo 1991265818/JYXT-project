@@ -194,6 +194,12 @@ function size(s, p, at) {
   p.risk = qty.mul(loss).toString()
   p.netR = gain.div(loss).toString()
 }
+export function approvalWait(p, m, at) {
+  if (at >= p.until) return '已到期'
+  if (!m || m.error || !m.quoteAt || at - m.quoteAt > 10000) return '无新鲜报价'
+  if (m.quoteAt <= p.after || !entryAt(p, m.price)) return '请等待计划生成后的区间内报价'
+  return ''
+}
 export function review(s, b, at) {
   expire(s, at)
   const p = s.plans.find((x) => x.id === b.planId && x.account === 'B')
@@ -207,9 +213,8 @@ export function review(s, b, at) {
     return transition(s, p, '拒绝', at, '人工拒绝')
   }
   if (b.decision !== 'approve') throw Error('审核参数错误')
-  const m = s.markets[p.symbol]
-  if (m.error || !m.quoteAt || at - m.quoteAt > 10000) throw Error('无新鲜报价')
-  if (m.quoteAt <= p.after || !entryAt(p, m.price)) throw Error('请等待计划生成后的区间内报价')
+  const wait = approvalWait(p, s.markets[p.symbol], at)
+  if (wait) throw Error(wait)
   const reason = size(s, p, at)
   if (reason) throw Error(reason)
   p.reviewNote = note
@@ -383,7 +388,13 @@ export function quote(s, symbol, price, at, range = null) {
     if (at <= p.after) continue
     const entry = entryAt(p, price)
     if (!entry) {
-      transition(s, p, '失效', at, '价格越界 ' + price)
+      const raw = D(price)
+      const gap = raw.lt(p.min)
+        ? '低于下限 ' + D(p.min).minus(raw)
+        : raw.gt(p.max)
+          ? '高于上限 ' + raw.minus(p.max)
+          : '触及退出条件或计入滑点后无法在区间内成交'
+      transition(s, p, '失效', at, '价格越界 ' + price + ' · ' + gap)
       continue
     }
     if (p.status === '待审') continue

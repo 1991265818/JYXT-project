@@ -655,3 +655,36 @@ test('空头趋势使用下行日线和降低的结构高点，止损只下移',
   trail(p, 94, 90)
   assert.equal(p.stop, '93')
 })
+
+test('ETH 空单低于入场下限 0.13 时记录提前失效，不产生模拟成交', () => {
+  const s = createRun('实时', { bias: 'both' })
+  const key = 'ETHUSDT'
+  for (const b of [...warm, { ...bar(30, 98), l: 98, h: 99 }]) closeBar(s, key, b, b.t + hour)
+  const p = s.plans[0]
+  Object.assign(p, { min: '1516.41', max: '1519.43', stop: '1548.28', target: '1457.21' })
+  quote(s, key, '1516.28000000', end + 5000)
+  assert.equal(p.status, '失效')
+  assert.match(p.reason, /低于下限 0\.13$/)
+  assert.equal(s.events.at(-1).at, end + 5000)
+  assert.equal(p.approvedAt, undefined)
+  assert.equal(s.ledger.length, 0)
+})
+test('待审状态区分等待新报价和可以审核', async (t) => {
+  const f = fixture()
+  t.after(() => f.close())
+  await f.bind()
+  await f.tick(3000, 100)
+  assert.match((await f.send('status')).plans[0].approvalWait, /等待/)
+  await f.tick(6000, 100)
+  assert.equal((await f.send('status')).plans[0].approvalWait, '')
+})
+test('超时信息标注交易对与行情类型', async () => {
+  const mock = {
+    fetch: async () => {
+      throw new DOMException('timeout', 'TimeoutError')
+    },
+  }
+  const reader = spotReader({}, mock, mock)
+  await assert.rejects(reader(btc, 'quote'), /BTCUSDT 成交报价请求超时/)
+  await assert.rejects(reader(btc, 'bars', undefined, '4h'), /4h K 线请求超时/)
+})
