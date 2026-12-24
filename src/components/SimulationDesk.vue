@@ -6,7 +6,9 @@ import './styles/entry-dialog.css'
 type Params = typeof defaults
 const params = ref({ ...defaults })
 const nameOf = (key?: string) => strategies.find((t) => t[0] === (key || 'EMA-ENTRY-01'))?.[1]
+type Levels = { price: number; atr: number; support?: number; resistance?: number }
 type Plan = {
+  pricing?: Levels & { anchor: number; rule: string }
   approvalWait?: string
   d?: number
   reviewNote?: string
@@ -55,6 +57,8 @@ type Account = {
 }
 type Bar = { v: string; t: number; o: string; h: string; l: string; c: string }
 type Market = {
+  levels?: Levels
+  lastEvaluation?: number
   condition?: string
   base?: { long: number; short: number; neutral: number }
   missed?: number
@@ -141,6 +145,12 @@ const latest = computed(() => ordered.value[0])
 const history = (p: Plan) => live.value?.events.filter((e) => e.id === p.id) ?? []
 const marketError = (message: string) => (/timeout|timed out/i.test(message) ? '行情请求超时' : message)
 function explanation(p: Plan) {
+  if (
+    p.status === '待审' &&
+    live.value?.markets[p.symbol] &&
+    now.value - live.value.markets[p.symbol].quoteAt > 10000
+  )
+    return '正在等待新成交价，审批时会重新获取报价。'
   if (p.status === '待审') return p.approvalWait || '可以审批。批准后还会用下一笔新报价复核。'
   if (p.status === '已预留') return '已批准，等待下一笔有效报价，尚未成交。'
   if (p.status !== '失效') return marketError(p.reason)
@@ -316,10 +326,11 @@ onUnmounted(() => clearInterval(timer))
             <button class="btn primary" @click="configure()">添加策略</button>
           </div>
           <p>
-            首次启用只预热。每个周期收盘后判断一次入场，刷新报价不会重复生成信号。漏扫时只补算指标，不追补旧计划。
+            收盘时判断信号。支撑和压力取最近 100 根内未被再次触及的确认低点和高点。ATR14
+            表示最近的波动幅度。审批和成交都需要 10 秒内的成交价。
           </p>
           <div class="table-scroll">
-            <table>
+            <table class="monitor-grid">
               <thead>
                 <tr>
                   <th>标的</th>
@@ -339,8 +350,12 @@ onUnmounted(() => clearInterval(timer))
                     }}
                   </td>
                   <td>
-                    {{ m.price || '—' }}
+                    {{ m.price ? fmt(m.price, 8) : '—' }}
                     <p>{{ time(m.quoteAt) }}</p>
+                    <p v-if="m.quoteAt" :class="{ warn: now - m.quoteAt > 10000 }">
+                      {{ Math.max(0, Math.floor((now - m.quoteAt) / 1000)) }} 秒前成交 ·
+                      {{ now - m.quoteAt > 10000 ? '等待更新' : '10 秒内' }}
+                    </p>
                   </td>
                   <td>
                     <p v-if="m.error" class="warn">
@@ -350,10 +365,18 @@ onUnmounted(() => clearInterval(timer))
                     </p>
                     {{ m.error ? '上次判断 · ' : '' }}{{ m.condition || '等待下一根收盘' }}
                     <p v-if="m.uncertain">持仓期间行情中断，暂停新增。</p>
-                    <p v-if="m.missed">上次漏扫 {{ time(m.missed) }} {{ m.missedReason }}</p>
+                    <p v-if="m.levels">
+                      收盘 {{ fmt(m.levels.price, 8) }} · ATR14 {{ fmt(m.levels.atr) }}<br />支撑
+                      {{ m.levels.support ?? '暂无' }} · 压力 {{ m.levels.resistance ?? '暂无' }}
+                    </p>
+                    <details v-if="m.missed">
+                      <summary>历史漏扫记录</summary>
+                      <p>{{ time(m.missed) }} · {{ m.missedReason }}。此记录不代表当前报价状态。</p>
+                    </details>
                   </td>
                   <td>
                     {{ time(m.end) }}
+                    <p v-if="m.lastEvaluation">最近判断 {{ time(m.lastEvaluation) }}</p>
                     <p>{{ nextClose(m) <= now ? '等待补线' : '下次收盘' }} {{ time(nextClose(m)) }}</p>
                   </td>
                   <td>
@@ -415,7 +438,10 @@ onUnmounted(() => clearInterval(timer))
                 >
               </div>
             </fieldset>
-            <p>信号收盘后 15 分钟内有效，允许偏离 ±0.1%。审批通过后等待新报价。</p>
+            <p>
+              按收盘价向交易方向最多延伸 0.1 倍 ATR14 入场，止损放在结构位外 0.5 倍
+              ATR14。目标取最近有效压力或支撑，扣费后至少 2 倍风险才可待审。15 分钟内有效，审批后再等新报价。
+            </p>
             <div class="dialog-actions">
               <span role="status">{{ message || error }}</span>
               <span v-if="live?.markets[editing]?.enabled">该策略已启用，如需修改请先停用。</span>
@@ -461,6 +487,18 @@ onUnmounted(() => clearInterval(timer))
             触发条件 · {{ p.evidence || '未记录' }}。{{
               p.d === -1 ? '预期价格下跌，模拟卖出后低价买回获利。' : '预期价格上涨，模拟买入后高价卖出获利。'
             }}
+          </p>
+          <p v-if="p.pricing">
+            收盘 {{ p.pricing.price }}，波动幅度 ATR14 为 {{ fmt(p.pricing.atr) }}。入场最多{{
+              p.d === 1 ? '上浮' : '下浮'
+            }}
+            0.1 倍 ATR。止损以{{ p.pricing.rule }} {{ p.pricing.anchor }} 为基准，向{{
+              p.d === 1 ? '下' : '上'
+            }}留出 0.5 倍 ATR。目标取最近未触及的{{ p.d === 1 ? '压力' : '支撑' }}位。
+          </p>
+          <p v-if="p.status === '待审' && live?.markets[p.symbol]">
+            最近成交 {{ live.markets[p.symbol].price }} · {{ time(live.markets[p.symbol].quoteAt) }} ·
+            点击批准时重新核价
           </p>
           <div class="terms">
             <div>
@@ -652,6 +690,19 @@ onUnmounted(() => clearInterval(timer))
   </div>
 </template>
 <style scoped>
+.monitor-grid td,
+.monitor-grid th {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+.monitor-grid td:nth-child(4) {
+  min-width: 180px;
+}
+.monitor-grid td:last-child {
+  min-width: 110px;
+}
+
 .terms {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));

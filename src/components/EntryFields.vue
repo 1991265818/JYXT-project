@@ -39,11 +39,11 @@ const entry = defineModel<typeof defaults>({ required: true })
     <p v-if="entry.strategy === 'trend' && entry.multi">
       做多要求日线收于上行的 20 日均线上方、4 小时高低点抬高、1 小时回调后收回快线。做空要求日线收于下行的 20
       日均线下方、4 小时高低点降低、1
-      小时反弹后跌回快线下方。多头按确认低点止损，空头按确认高点止损，浮盈后只收紧止损。
+      小时反弹后跌回快线下方。多头按确认低点设置止损，空头按确认高点设置止损，浮盈后只收紧止损。
     </p>
     <p v-else-if="entry.strategy === 'trend'">旧版小时线策略。停用后重新添加可切换至多周期判断。</p>
     <p v-if="entry.strategy === 'breakout'">
-      做多等待突破前高后回踩收阳，做空等待跌破前低后反抽收阴。以原突破或跌破位置止损，记录确认量与前 20
+      做多等待突破前高后回踩收阳，做空等待跌破前低后反抽收阴。以原突破或跌破位置为止损参考，记录确认量与前 20
       根均量之比。
     </p>
     <div class="fields">
@@ -83,7 +83,7 @@ const entry = defineModel<typeof defaults>({ required: true })
           ></label
         >
       </template>
-      <template v-if="entry.strategy !== 'ST-001'">
+      <template v-if="!spot">
         <label v-if="entry.strategy !== 'breakout' && !(entry.strategy === 'trend' && entry.multi)"
           >止损 %<input type="number" v-model.number="entry.stopPct" min=".2" max="10" step=".1" /><small
             >填 2 表示多头下跌 2% 或空头上涨 2% 时止损。</small

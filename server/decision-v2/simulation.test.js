@@ -139,6 +139,7 @@ function fixture() {
   let at = end - 1000,
     price = '99',
     list = [btc],
+    lag = 0,
     offline = false
   const file = join(mkdtempSync(join(tmpdir(), 'decision-')), 'test.sqlite')
   const options = {
@@ -152,7 +153,7 @@ function fixture() {
       if (kind === 'bars') return { source: 'mock', rows: rows(start ? [cross.at(-1)] : warm) }
       if (kind === 'spec') return { step: '0.01', tick: '0.01', minimum: '5' }
       assert.equal(kind, 'quote')
-      return { price, time: at, source: 'mock' }
+      return { price, time: at - lag, source: 'mock' }
     },
   }
   let app = createSimulation(options)
@@ -187,6 +188,9 @@ function fixture() {
     },
     unwatch() {
       list = []
+    },
+    lag(ms) {
+      lag = ms
     },
     disconnect() {
       offline = true
@@ -687,4 +691,68 @@ test('超时信息标注交易对与行情类型', async () => {
   const reader = spotReader({}, mock, mock)
   await assert.rejects(reader(btc, 'quote'), /BTCUSDT 成交报价请求超时/)
   await assert.rejects(reader(btc, 'bars', undefined, '4h'), /4h K 线请求超时/)
+})
+
+test('收盘时成交过旧先保留边界，恢复后只评估一次，审批再次核价', async (t) => {
+  const f = fixture()
+  t.after(f.close)
+  await f.bind()
+  f.lag(12000)
+  await f.tick(3000, 100)
+  const pending = await f.send('status')
+  assert.match(pending.markets[btc].error, /滞后 12 秒/)
+  assert.equal(pending.markets[btc].end, end - hour)
+  assert.equal(pending.plans.length, 0)
+  f.lag(0)
+  await f.tick(6000, 100)
+  await f.tick(9000, 100)
+  const s = await f.send('status')
+  assert.equal(s.plans.length, 1)
+  assert.equal(s.markets[btc].missed, undefined)
+  f.lag(20000)
+  await assert.rejects(approve(f), /滞后/)
+  assert.equal((await f.send('ledger')).length, 0)
+})
+test('成交时间过旧时从同一现货源查询聚合成交，保留交易所时间', async () => {
+  const at = Date.now(),
+    calls = []
+  const mock = {
+    fetch: async (url) => {
+      calls.push(url.pathname)
+      return Response.json(calls.length === 1 ? [{ time: at - 30000, price: '98' }] : [{ T: at, p: '100' }])
+    },
+  }
+  const q = await spotReader({}, mock, mock)(btc, 'quote')
+  assert.equal(q.time, at)
+  assert.equal(q.price, '100')
+  assert.deepEqual(calls, ['/api/v3/trades', '/api/v3/aggTrades'])
+})
+test('现货结构定价：双向按 ATR 限价，使用未触及的目标，净空间不足拦截', () => {
+  for (const d of [1, -1])
+    for (const distance of [20, 3, 0]) {
+      const key = btc + ':EMA-ENTRY-01',
+        s = createRun('实时', { ...free, bias: 'both' })
+      const prices = Array.from({ length: 31 }, (_, i) => ({ ...bar(i), o: 100, c: 100, h: 101, l: 99 }))
+      prices[17].l = d === 1 ? 98 : 100 - distance
+      prices[17].h = d === 1 ? 100 + distance : 102
+      if (!distance) {
+        prices[17].h = d === 1 ? 101 : 102
+        prices[17].l = d === 1 ? 98 : 99
+      }
+      prices[30].c = 100 + d * 0.5
+      for (const b of prices) closeBar(s, key, b, b.t + hour)
+      if (!distance) {
+        assert.equal(s.plans.length, 0)
+        assert.match(s.markets[key].condition, /没有未触及/)
+        continue
+      }
+      const p = s.plans[0]
+      assert.equal(p.d, d)
+      assert.equal(+p.target, 100 + d * distance)
+      assert.equal(p.pricing.anchor, 100 - d * 2)
+      assert.ok(d * (p.pricing.anchor - p.stop) >= 0.5 * p.pricing.atr - 1e-8)
+      assert.ok(+p.max - p.min <= 0.1 * p.pricing.atr + 1e-8)
+      assert.equal(p.status, distance === 20 ? '待审' : '拦截')
+      if (distance === 3) assert.match(p.reason, /净盈亏比/)
+    }
 })

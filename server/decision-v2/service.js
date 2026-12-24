@@ -1,3 +1,4 @@
+import { structure } from './levels.js'
 import { scanReader, asset, bindingKey, checkDuplicate, durations } from '../decision-v2/bindings.js'
 import { reviewCsv } from './export.js'
 import { parameters } from './strategies.js'
@@ -24,10 +25,10 @@ import {
 } from './engine.js'
 
 export function spotReader(env, transport, direct) {
-  return async (symbol, kind, startTime, interval = '1h') => {
+  return async function request(symbol, kind, startTime, interval = '1h') {
     if (!symbols.includes(symbol)) throw Error('仅限 BTCUSDT / ETHUSDT 现货')
     const c = sourceConfig(env, 'spot')
-    const path = { spec: '/exchangeInfo', quote: '/trades', bars: '/klines' }[kind]
+    const path = { spec: '/exchangeInfo', quote: '/trades', aggregate: '/aggTrades', bars: '/klines' }[kind]
     const url = new URL(c.rest + c.prefix + path)
     url.searchParams.set('symbol', symbol)
     if (kind === 'bars') {
@@ -35,7 +36,7 @@ export function spotReader(env, transport, direct) {
       url.searchParams.set('limit', startTime ? '1000' : '100')
       if (startTime) url.searchParams.set('startTime', String(startTime))
     }
-    if (kind === 'quote') url.searchParams.set('limit', '1')
+    if (kind === 'quote' || kind === 'aggregate') url.searchParams.set('limit', '1')
     try {
       const r = await (c.mode === 'direct' ? direct : transport).fetch(url, {
         redirect: 'error',
@@ -48,7 +49,15 @@ export function spotReader(env, transport, direct) {
       }
       const data = await r.json()
       if (kind === 'bars') return { source: c.rest, rows: data }
-      if (kind === 'quote') return { source: c.rest, price: data[0]?.price, time: data[0]?.time }
+      if (kind === 'aggregate') return { source: c.rest, price: data[0]?.p, time: data[0]?.T }
+      if (kind === 'quote') {
+        const q = { source: c.rest, price: data[0]?.price, time: data[0]?.time }
+        if (q.time && Date.now() - q.time > 10000) {
+          const next = await request(symbol, 'aggregate')
+          if (next.source === q.source && next.time > q.time) return next
+        }
+        return q
+      }
       const item = data.symbols?.find(
         (x) => x.symbol === symbol && x.status === 'TRADING' && x.isSpotTradingAllowed,
       )
@@ -64,7 +73,7 @@ export function spotReader(env, transport, direct) {
       return spec
     } catch (e) {
       if (e.name === 'TimeoutError' || /timeout|timed out/i.test(e.message)) {
-        const item = kind === 'bars' ? interval + ' K 线' : kind === 'quote' ? '成交报价' : '交易规则'
+        const item = kind === 'bars' ? interval + ' K 线' : kind !== 'spec' ? '成交报价' : '交易规则'
         throw Error(symbol + ' ' + item + '请求超时（8 秒）')
       }
       throw e
@@ -72,6 +81,11 @@ export function spotReader(env, transport, direct) {
   }
 }
 function fresh(q, at) {
+  if (Number.isSafeInteger(q.time)) {
+    if (q.time > at) throw Error('成交时间领先本机 ' + (q.time - at) + ' 毫秒，请检查系统校时')
+    if (at - q.time > 10000)
+      throw Error('成交报价已滞后 ' + Math.floor((at - q.time) / 1000) + ' 秒，超过 10 秒限制')
+  }
   if (
     !Number.isSafeInteger(q.time) ||
     q.time > at ||
@@ -79,7 +93,7 @@ function fresh(q, at) {
     !(+q.price > 0) ||
     !Number.isFinite(+q.price)
   )
-    throw Error('缺少 10 秒内的现货成交报价')
+    throw Error('成交报价缺少有效价格或交易时间')
 }
 function report(s) {
   return { ...s, accounts: Object.values(s.accounts).map((a) => ({ ...a, ...balance(s, a) })) }
@@ -246,9 +260,7 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
           )
           if (
             now() < m.retryAt ||
-            (!needsQuote &&
-              now() - m.quoteAt < 15000 &&
-              m.end >= Math.floor((now() - 3000) / period) * period)
+            (!needsQuote && now() - m.quoteAt < 6000 && m.end >= Math.floor((now() - 3000) / period) * period)
           )
             return { ...packet, idle: true }
           if (m.enabled && m.end < Math.floor(now() / period) * period) {
@@ -312,10 +324,15 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
           }
           try {
             fresh(q ?? {}, at)
+            if (packet.bars?.length && q.time < packet.bars.at(-1).t + packet.period)
+              throw Error('等待收盘后的首笔成交报价')
             if (q.source !== m.source) throw Error('来源变化')
           } catch (e) {
             packet.error = packet.error || e.message
             packet.q = null
+            // Keep the latest boundary available for a short retry. Never replay old entries.
+            if (packet.bars?.length && at - (packet.bars.at(-1).t + packet.period) < 60000)
+              packet.bars = undefined
           }
           m.error = packet.error || ''
           if (m.error) {
@@ -339,6 +356,8 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
             m.spec = { ...m.spec, ...spec }
             for (const bar of bars) {
               const allow =
+                bar.t + period === Math.floor(at / period) * period &&
+                at - (bar.t + period) < 60000 &&
                 !m.error &&
                 !unsafe &&
                 bar.t >= m.bound - period &&
@@ -351,11 +370,14 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
                     ? '持仓行情中断'
                     : at >= m.missed + 900000
                       ? '补线时已过 15 分钟有效期'
-                      : bar.t + period < m.bound
-                        ? '启用前的历史收盘'
-                        : '扫描心跳间隔达到 15 秒')
+                      : at - m.missed >= 60000
+                        ? '收盘数据延迟超过 60 秒'
+                        : bar.t + period < m.bound
+                          ? '启用前的历史收盘'
+                          : '扫描心跳间隔达到 15 秒')
               }
               closeBar(s, k, bar, at, allow)
+              if (allow) m.lastEvaluation = at
             }
           }
         }
@@ -444,13 +466,17 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
       if (!symbols.includes(asset(k)) || typeof b.enabled !== 'boolean') throw Error('绑定参数错误')
       if (b.enabled) {
         if (!watch().includes(asset(k))) throw Error('请先添加现货自选')
-        ;[data, spec, q] = await Promise.all([
+        ;[data, spec] = await Promise.all([
           read(asset(k), 'bars', undefined, config.interval ?? '1h'),
           read(asset(k), 'spec'),
-          read(asset(k), 'quote'),
         ])
         if (config.multi) context = await higher(k, data.source, now())
+        q = await read(asset(k), 'quote')
       }
+    }
+    if (path === 'review' && b.decision === 'approve') {
+      const pending = get('live').plans.find((x) => x.id === b.planId)
+      if (pending?.status === '待审' && pending.until > now()) q = await read(asset(pending.symbol), 'quote')
     }
     if (path === 'replays') run = await history(b)
     if (path === 'scan') scanned = await scan()
@@ -470,7 +496,7 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
           const bars = validate(data.rows, at, period)
           if (bars.at(-1).t + period !== Math.floor(at / period) * period || data.source !== q.source)
             throw Error('最新闭线缺失或来源变化')
-          const parameters = costs(b)
+          const parameters = { ...costs(b), structure: !!b.independent }
           const version = db
             .prepare('INSERT INTO strategy_versions(at,body) VALUES(?,?)')
             .run(at, JSON.stringify(parameters)).lastInsertRowid
@@ -508,6 +534,15 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
       } else if (path === 'review') {
         const p = s.plans.find((x) => x.id === b.planId)
         if (b.decision === 'approve' && (!p || !watch().includes(asset(p.symbol)))) throw Error('自选已移除')
+        if (q && p?.status === '待审') {
+          const market = s.markets[p.symbol]
+          fresh(q, at)
+          if (q.source !== market.source || q.time < market.quoteAt)
+            throw Error('报价来源变化或时间倒退，等待重新核验')
+          if (q.time === market.quoteAt && +q.price !== +market.price) throw Error('同一时刻的成交报价冲突')
+          market.price = q.price
+          market.quoteAt = q.time
+        }
         review(s, b, at)
       } else if (path === 'pause') {
         if (typeof b.paused !== 'boolean') throw Error('暂停参数错误')
@@ -541,6 +576,10 @@ export function createSimulation({ file, read, watch, now = Date.now, interval =
             expire(s, at)
             for (const p of s.plans)
               if (p.status === '待审') p.approvalWait = approvalWait(p, s.markets[p.symbol], at)
+            if (path === 'status')
+              for (const [key, m] of Object.entries(s.markets)) {
+                if (key.includes(':') && !m.levels) m.levels = structure(m.bars)
+              }
             s.versions = db
               .prepare('SELECT version,at,body FROM strategy_versions ORDER BY version DESC')
               .all()

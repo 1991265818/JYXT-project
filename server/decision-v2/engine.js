@@ -1,3 +1,4 @@
+import { structure, priceLevels } from './levels.js'
 import { asset, trail, durations, trendContext } from '../decision-v2/bindings.js'
 import { evaluate, parameters, names, shortNames } from './strategies.js'
 import Decimal from 'decimal.js'
@@ -177,6 +178,7 @@ function size(s, p, at) {
       .minus(D.max(0, D(a.start).minus(equity)))
       .minus(risk),
   )
+  if (p.pricing && !entryAt(p, p.d === 1 ? p.min : p.max)) return '入场区间不足以覆盖滑点和价格刻度'
   const unit = cost(p, p.max),
     worst = p.d === -1 ? D(p.min).mul(D(1).minus(p.fee)) : unit,
     loss = worst.minus(proceeds(p, p.stop)).mul(p.d ?? 1),
@@ -193,10 +195,12 @@ function size(s, p, at) {
   p.qty = qty.toString()
   p.risk = qty.mul(loss).toString()
   p.netR = gain.div(loss).toString()
+  if (p.pricing && D(p.netR).lt(2)) return '扣除费用与滑点后净盈亏比不足 2，放弃入场'
 }
 export function approvalWait(p, m, at) {
   if (at >= p.until) return '已到期'
-  if (!m || m.error || !m.quoteAt || at - m.quoteAt > 10000) return '无新鲜报价'
+  if (!m || m.error || !m.quoteAt || at - m.quoteAt > 10000 || m.quoteAt > at)
+    return m?.error || '等待 10 秒内的有效成交价'
   if (m.quoteAt <= p.after || !entryAt(p, m.price)) return '请等待计划生成后的区间内报价'
   return ''
 }
@@ -242,12 +246,23 @@ export function closeBar(s, symbol, bar, at, allow = true) {
     m.base[m.fast > m.slow ? 'long' : m.fast < m.slow ? 'short' : 'neutral']++
   }
   m.direction = m.fast > m.slow ? '多' : m.fast < m.slow ? '空' : '中性'
+  const useStructure =
+    config.structure === true || (s.mode === '实时' && symbol.includes(':') && config.structure !== false)
+  if (useStructure) m.levels = structure(m.bars)
   if (config.multi && m.higher) {
     m.context = trendContext(m.higher.days, m.higher.four, end)
     m.shortContext = trendContext(m.higher.days, m.higher.four, end, -1)
     for (const plan of s.plans)
-      if (plan.symbol === symbol && open(plan) && end > plan.entryAt)
-        trail(plan, plan.d === -1 ? m.shortContext.support : m.context.support, +bar.c)
+      if (plan.symbol === symbol && open(plan) && end > plan.entryAt) {
+        const anchor = plan.d === -1 ? m.shortContext.support : m.context.support
+        if (!plan.pricing) trail(plan, anchor, +bar.c)
+        else if (anchor && m.levels?.atr) {
+          const candidate = D(anchor)
+            .minus(D(m.levels.atr).mul(0.5 * plan.d))
+            .toNearest(plan.tick, plan.d === 1 ? D.ROUND_FLOOR : D.ROUND_CEIL)
+          trail(plan, +candidate, +bar.c)
+        }
+      }
   }
   const hit = evaluate(m, config, previous)
   if (!allow || !hit || s.paused || at >= end + 900000) return
@@ -273,12 +288,30 @@ export function closeBar(s, symbol, bar, at, allow = true) {
     price: bar.c,
   })
 
-  const price = D(bar.c)
-  const stop =
-    config.multi || config.strategy === 'breakout'
-      ? D(m.support)
-      : price.mul(D(1).minus(D(config.stopPct).mul(d).div(100)))
-  const down = (k) => floor(price.mul(k), config.tick).toString()
+  const levels = useStructure ? priceLevels(m, config) : null
+  if (levels?.blocked) {
+    m.condition += ' · 不生成计划，' + levels.blocked
+    s.signals.at(-1).blocked = levels.blocked
+    return
+  }
+  let prices = levels
+  if (!prices) {
+    const price = D(bar.c)
+    const stop =
+      config.multi || config.strategy === 'breakout'
+        ? D(m.support)
+        : price.mul(D(1).minus(D(config.stopPct).mul(d).div(100)))
+    const down = (k) => floor(price.mul(k), config.tick).toString()
+    prices = {
+      min: price.mul('.999').toNearest(config.tick, D.ROUND_CEIL).toString(),
+      max: down('1.001'),
+      stop: stop.toNearest(config.tick, d === -1 ? D.ROUND_CEIL : D.ROUND_FLOOR).toString(),
+      target: price
+        .plus(price.minus(stop).mul(config.reward))
+        .toNearest(config.tick, d === -1 ? D.ROUND_CEIL : D.ROUND_FLOOR)
+        .toString(),
+    }
+  }
   for (const account of s.mode === '实时' ? ['B'] : Object.keys(s.accounts)) {
     const p = {
       ...config,
@@ -289,18 +322,19 @@ export function closeBar(s, symbol, bar, at, allow = true) {
       end,
       after: at,
       until: end + 900000,
-      min: price.mul('.999').toNearest(config.tick, D.ROUND_CEIL).toString(),
-      max: down('1.001'),
-      stop: stop.toNearest(config.tick, d === -1 ? D.ROUND_CEIL : D.ROUND_FLOOR).toString(),
-      target: price
-        .plus(price.minus(stop).mul(config.reward))
-        .toNearest(config.tick, d === -1 ? D.ROUND_CEIL : D.ROUND_FLOOR)
-        .toString(),
+      ...prices,
       strategyName: (d === -1 ? shortNames : names)[config.strategy],
       evidence: m.condition,
       revision: 0,
     }
-    const reason = size(s, p, at)
+    const outside =
+      p.pricing &&
+      m.quoteAt >= end &&
+      (d === 1
+        ? +m.price > +p.max || +m.price <= p.pricing.anchor
+        : +m.price < +p.min || +m.price >= p.pricing.anchor)
+    const reason = outside ? '收盘后报价已越过追价边界或跌破/升破结构位' : size(s, p, at)
+    if (reason && p.pricing) m.condition += ' · ' + reason
     s.plans.push(p)
     transition(s, p, reason ? '拦截' : account === 'A' ? '已预留' : '待审', at, reason)
   }
@@ -389,6 +423,14 @@ export function quote(s, symbol, price, at, range = null) {
     const entry = entryAt(p, price)
     if (!entry) {
       const raw = D(price)
+      // A pullback may return inside the band, but a broken anchor or chase ends the setup.
+      if (
+        p.pricing &&
+        p.status === '待审' &&
+        !stopped(p, price) &&
+        (p.d === 1 ? raw.lt(p.min) && raw.gt(p.pricing.anchor) : raw.gt(p.max) && raw.lt(p.pricing.anchor))
+      )
+        continue
       const gap = raw.lt(p.min)
         ? '低于下限 ' + D(p.min).minus(raw)
         : raw.gt(p.max)
